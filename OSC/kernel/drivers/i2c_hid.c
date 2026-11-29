@@ -260,7 +260,12 @@ int i2c_hid_init(i2c_hid_info_t *out)
         uint64_t bar; uint32_t ai;
         if (list[ci].class_code != 0x0C || list[ci].subclass != 0x80) continue;
         bar = pci_read_bar64(&list[ci], 0);
-        if (!bar || (bar & 1)) continue;
+        /* pci_read_bar64() masks the low 4 bits off, so an IO-space
+           BAR comes back with bit 0 already clear: testing bar & 1
+           here could never fire (same dead guard fixed in xhci.c).
+           Test the raw BAR0 instead — pci_read_bar() returns the
+           config value unmasked. */
+        if (!bar || (pci_read_bar(&list[ci], 0) & 1)) continue; /* IO-space BAR: no MMIO to read */
         if (!i2c_init_controller(bar)) continue;
         for (ai = 0; ai < sizeof(addrs); ai++) {
             int is_abs = 0, prio = try_slave(addrs[ai], &is_abs);
