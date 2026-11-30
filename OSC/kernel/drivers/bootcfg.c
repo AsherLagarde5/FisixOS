@@ -67,11 +67,19 @@ int bootcfg_format(const bootcfg_t *cfg, char *buf, size_t cap)
     int n=0, i=0, v;
     if (!cfg || !buf || cap<16) return -1;
     tmp[n++]='d'; tmp[n++]='e'; tmp[n++]='f'; tmp[n++]='a'; tmp[n++]='u'; tmp[n++]='l'; tmp[n++]='t'; tmp[n++]='=';
+    /* Same ranges bootcfg_parse() enforces (0-99 / 0-3600): a
+       negative value would print as an empty number, and a
+       10-digit value would overflow the 8-byte dig[] below,
+       so clamp here instead of trusting the caller. */
     v = cfg->default_choice;
+    if (v < 0) v = 0;
+    if (v > 99) v = 99;
     { char dig[8]; int d=0; if (v==0) dig[d++]='0'; while (v>0) { dig[d++]=(char)('0'+v%10); v/=10; } while (d>0) tmp[n++]=dig[--d]; }
     tmp[n++]='\n';
     tmp[n++]='t'; tmp[n++]='i'; tmp[n++]='m'; tmp[n++]='e'; tmp[n++]='o'; tmp[n++]='u'; tmp[n++]='t'; tmp[n++]='=';
     v = cfg->timeout_secs;
+    if (v < 0) v = 0;
+    if (v > 3600) v = 3600;
     { char dig[8]; int d=0; if (v==0) dig[d++]='0'; while (v>0) { dig[d++]=(char)('0'+v%10); v/=10; } while (d>0) tmp[n++]=dig[--d]; }
     tmp[n++]='\n';
     tmp[n]=0;
