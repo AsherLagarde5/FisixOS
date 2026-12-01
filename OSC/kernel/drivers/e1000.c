@@ -1,6 +1,10 @@
 #include "e1000.h"
 #include "pci.h"
-/* Generic Intel e1000 (QEMU -nic user,model=e1000) driver, polling.
+/* Generic Intel e1000 PCI driver, polling. Works on real Intel
+e1000-class NICs and in QEMU -nic user,model=e1000 test VMs.
+ * Does NOT cover the Latitude 5420 I219-LM (different device) or
+ * AX201 Wi-Fi (CNVi) — those need separate drivers, see latitude5420.c. */
+/* Original header, kept for history:
  * Registers are MMIO offsets from BAR0. TX ring: 8 legacy descriptors.
  * Send: fill descriptor, set TDT, poll DD bit. No RX / IRQ in v1,
  * no TCP/IP: this proves the NIC can transmit a frame, which is
@@ -44,6 +48,7 @@ int e1000_recv(uint8_t *buf, uint32_t maxlen)
     if (!(desc[12] & 0x01)) return 0; /* DD bit not set */
     len = (uint32_t)desc[8] | ((uint32_t)desc[9] << 8);
     if (len > maxlen) len = maxlen;
+    if (len > 2048) len = 2048; /* RX buffers are 2048 bytes each; a jumbo/garbage length must not over-read past g_rx_buf. */
     for (i = 0; i < len; i++) buf[i] = g_rx_buf[g_rx_head * 2048 + i];
     desc[12] = 0; desc[13] = 0; desc[8] = 0; desc[9] = 0;
     __asm__ volatile ("mfence" ::: "memory");
@@ -67,7 +72,7 @@ static void pci_enable(pci_device_t *d){
 int e1000_init(e1000_info_t *out){
     pci_device_t d; uint32_t ral, rah, i;
     if(!pci_find_device_class(0x02,&d)) return 0;
-    /* Only claim Intel e1000-class devices (vendor 8086, device 100E/100F/10D3 etc. by class check in caller test); QEMU e1000 is 100E. */
+    /* Only claim Intel e1000-class devices (vendor 8086, device 100E/100F/10D3 etc. by class check in caller test); e.g. device 100E on a real/QEMU e1000. */
     if(d.vendor_id!=0x8086u) return 0;
     pci_enable(&d);
     g_bar=pci_read_bar64(&d,0); if(!g_bar) return 0;
