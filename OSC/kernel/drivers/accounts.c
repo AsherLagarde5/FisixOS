@@ -245,13 +245,25 @@ int accounts_setup_first_user(const CHAR16 *name, const CHAR16 *password)
 {
     if (accounts_saved_store || !valid_str(name) || !valid_str(password))
         return 0;
+    /* Keep the fallback account so a failed save can roll the setup
+       back, like accounts_add() does: otherwise memory would hold a
+       user the disk never got, and it would vanish on the next load. */
+    CHAR16 old_name[ACCOUNT_TEXT_MAX + 1];
+    CHAR16 old_password[ACCOUNT_TEXT_MAX + 1];
+    int old_admin = accounts[0].admin;
+    copy_str(old_name, accounts[0].name);
+    copy_str(old_password, accounts[0].password);
     copy_str(accounts[0].name, name);
     copy_str(accounts[0].password, password);
     accounts[0].admin = 1;
     account_count = 1;
     current_account = -1;
-    if (!accounts_save())
+    if (!accounts_save()) {
+        copy_str(accounts[0].name, old_name);
+        copy_str(accounts[0].password, old_password);
+        accounts[0].admin = old_admin;
         return 0;
+    }
     accounts_saved_store = 1;
     return 1;
 }
