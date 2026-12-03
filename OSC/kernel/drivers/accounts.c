@@ -245,23 +245,20 @@ int accounts_setup_first_user(const CHAR16 *name, const CHAR16 *password)
 {
     if (accounts_saved_store || !valid_str(name) || !valid_str(password))
         return 0;
-    /* Keep the fallback account so a failed save can roll the setup
-       back, like accounts_add() does: otherwise memory would hold a
-       user the disk never got, and it would vanish on the next load. */
-    CHAR16 old_name[ACCOUNT_TEXT_MAX + 1];
-    CHAR16 old_password[ACCOUNT_TEXT_MAX + 1];
-    int old_admin = accounts[0].admin;
-    copy_str(old_name, accounts[0].name);
-    copy_str(old_password, accounts[0].password);
+    /* No rollback here, unlike accounts_add(): on a failed save the new
+       account deliberately STAYS in memory as session-only. The only
+       caller (first-time setup in efi_main.c) offers exactly that on
+       read-only media, and login after setup checks the in-memory
+       list — rolling back to the fallback admin would make the
+       user's new credentials fail with "invalid credentials" forever
+       on a live boot. It cannot persist by accident: accounts_saved_store
+       stays 0, so the next boot re-runs first-time setup. */
     copy_str(accounts[0].name, name);
     copy_str(accounts[0].password, password);
     accounts[0].admin = 1;
     account_count = 1;
     current_account = -1;
     if (!accounts_save()) {
-        copy_str(accounts[0].name, old_name);
-        copy_str(accounts[0].password, old_password);
-        accounts[0].admin = old_admin;
         return 0;
     }
     accounts_saved_store = 1;
