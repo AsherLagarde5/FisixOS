@@ -74,6 +74,10 @@ static void eosfs_add_entry(const CHAR16 *name, eosfs_entry_type_t type)
 {
     int i = 0;
 
+    if (name == 0) {
+        return;
+    }
+
     if (g_entry_count >= EOSFS_MAX_ENTRIES) {
         return;
     }
@@ -90,6 +94,10 @@ static void eosfs_add_entry(const CHAR16 *name, eosfs_entry_type_t type)
 static void eosfs_add_partition(const CHAR16 *name, uint64_t start, uint64_t end)
 {
     int i = 0;
+
+    if (name == 0) {
+        return;
+    }
 
     if (g_partition_count >= 4) {
         return;
