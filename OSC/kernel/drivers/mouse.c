@@ -89,5 +89,9 @@ void mouse_update_from_packet(const MousePacket *packet)
         return;
 
     mouse_latest_packet = *packet;
+    /* Same 3-button mask as mouse_handle_interrupt(): a HID report
+       can carry extra button bits in the high nibble, and only the
+       low three bits are real buttons. */
+    mouse_latest_packet.buttons &= 0x07;
     mouse_latest_packet.protocol = packet->protocol;
 }
