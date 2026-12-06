@@ -585,6 +585,14 @@ int fat_format_fat32(uint8_t *img, size_t len, uint32_t spc, const char *label)
     if (!img || len < 512 || (len % 512)!=0) return FAT_ERR_GENERIC;
     if (spc==0 || (spc & (spc-1))!=0 || spc>128) return FAT_ERR_GENERIC;
     total_sectors = (uint32_t)(len/512);
+    /* A FAT32 volume needs at least 65525 clusters plus the 32
+       reserved sectors and both FATs. Reject anything smaller
+       up front: without this, total_sectors - 32 - 2*fat_sectors
+       underflows (unsigned) on a tiny image, the clusters <
+       65525 check below is defeated by the wrapped value, and
+       the FSInfo / backup-boot / FAT writes land far past the
+       end of the buffer. */
+    if (total_sectors < 65525u * spc + 32u + 2u) return FAT_ERR_TOO_BIG;
     fat_sectors = 0;
     for (i=0;i<4;i++) {
         data_sectors = total_sectors - 32 - 2*fat_sectors;
@@ -607,7 +615,11 @@ int fat_format_fat32(uint8_t *img, size_t len, uint32_t spc, const char *label)
     wr32(img+36, fat_sectors); wr16(img+40, 0); wr16(img+42, 0);
     wr32(img+44, 2); wr16(img+48, 1); wr16(img+50, 6);
     img[64]=0x80; img[66]=0x29; wr32(img+67, 0x46495349u);
-    { const char *lbl = label ? label : "NO NAME    "; int k; for (k=0;k<11;k++) img[71+k]=(uint8_t)(lbl[k] ? lbl[k] : ' '); }
+    /* Copy at most 11 label bytes, stopping at the NUL: the old
+       loop read lbl[k] for all k<11 even past a short label's
+       terminator, reading past the end of the string. Pad the
+       rest with spaces, as before. */
+    { const char *lbl = label ? label : "NO NAME    "; int k; for (k=0;k<11 && lbl[k];k++) img[71+k]=(uint8_t)lbl[k]; for (;k<11;k++) img[71+k]=' '; }
     { const char *typ="FAT32   "; int k; for (k=0;k<8;k++) img[82+k]=(uint8_t)typ[k]; }
     img[510]=0x55; img[511]=0xAA;
     /* FSInfo, sector 1. */
