@@ -85,9 +85,13 @@ static int accounts_open(EFI_FILE_PROTOCOL **file, UINT64 mode)
         return 0;
 
     /* Guard Open/Close like OpenVolume above: a NULL entry must fail
-       cleanly instead of crashing the loader on a bad protocol. */
-    if (!root->Open || !root->Close)
+       cleanly instead of crashing the loader on a bad protocol.
+       Close the root handle first: it was already opened above, and
+       leaking it on this early return would leave the volume open. */
+    if (!root->Open || !root->Close) {
+        root->Close(root);
         return 0;
+    }
 
     /* Use a static filename to avoid temp array lifetime issues */
     static const CHAR16 filename[] = L"\\fisix_users.db";
