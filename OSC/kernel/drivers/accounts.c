@@ -64,6 +64,10 @@ static int accounts_open(EFI_FILE_PROTOCOL **file, UINT64 mode)
     if (!file || !gBS || !gBS->LocateProtocol)
         return 0;
 
+    /* Start with a NULL out-param so every failure path below leaves
+       the caller with NULL instead of a stale pointer. */
+    *file = 0;
+
     if (fisix_selected_fs) {
         fs = fisix_selected_fs;
     } else {
