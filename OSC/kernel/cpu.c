@@ -41,8 +41,12 @@ int cpu_get_info(cpu_info_t *info)
         g_cpu_info.vendor = CPU_VENDOR_UNKNOWN;
     }
 
-    /* Leaf 1 is only valid if the CPU reports it. */
+    /* Leaf 1 is only valid if the CPU reports it. Hand back what we
+       already know (vendor) before failing, so callers never read an
+       uninitialised cpu_info_t — cpu_init() checks info.vendor
+       without looking at the return value. */
     if (eax < 1) {
+        *info = g_cpu_info;
         return 0;
     }
 
