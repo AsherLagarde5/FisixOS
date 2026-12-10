@@ -90,10 +90,13 @@ static int accounts_open(EFI_FILE_PROTOCOL **file, UINT64 mode)
 
     /* Guard Open/Close like OpenVolume above: a NULL entry must fail
        cleanly instead of crashing the loader on a bad protocol.
-       Close the root handle first: it was already opened above, and
-       leaking it on this early return would leave the volume open. */
+       Close the root handle first, if it can be closed: it was
+       already opened above, and leaking it on this early return
+       would leave the volume open. A NULL Close entry must NOT be
+       called — the old code called it unconditionally here. */
     if (!root->Open || !root->Close) {
-        root->Close(root);
+        if (root->Close)
+            root->Close(root);
         return 0;
     }
 
