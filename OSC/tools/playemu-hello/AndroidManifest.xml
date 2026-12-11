@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- PlayEmu Hello: the test Android 13 app for PlayEmu.
+     Target: API 33 (Android 13). Pure Java, no native code, no
+     permissions — but it declares a uses-library on
+     com.google.android.gms, so the APK inspector judges it
+     NEEDS_PLAY_SERVICES, and PlayEmu should re-judge it
+     PLAYEMU_COVERED. This is the fixture that proves the lie
+     layer covers exactly the GMS blocker and nothing else. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.asher.playemuhello"
+    android:versionCode="1"
+    android:versionName="1.0">
+    <uses-sdk android:minSdkVersion="24" android:targetSdkVersion="33" />
+    <application android:label="PlayEmu Hello">
+        <uses-library android:name="com.google.android.gms" android:required="false" />
+        <activity android:name=".MainActivity"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>

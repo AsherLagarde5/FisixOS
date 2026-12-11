@@ -110,7 +110,8 @@ int fse_main(fisix_api_t *api)
 {
     int pr = api->file_read("SYSTEM\\PATH.TXT", g_path, sizeof(g_path));
     if (pr < 0) api->file_read("fisixpath.txt", g_path, sizeof(g_path));
-    out(api, "DOSIFY shell active. Type 'exit' to leave. Type 'help' for commands."); nl(api);
+    out(api, "DOSIFY shell for FisixOS - Fisix port of ReTerm/Dosify, not the full Windows ReTerm."); nl(api);
+    out(api, "Type 'exit' to leave. Type 'help' for commands."); nl(api);
     out(api, "Batch is removed here: use Dosify commands, not .bat files."); nl(api);
     for (;;) {
         int r;
@@ -123,7 +124,7 @@ int fse_main(fisix_api_t *api)
         if (seq(g_line, "help")) print_help(api);
         else if (starts(g_line, "echo ")) out(api, g_line + 5), nl(api);
         else if (seq(g_line, "echo")) nl(api);
-        else if (seq(g_line, "ver")) { out(api, "DOSIFY for FisixOS 0.4 (ReTerm, .fse, API v2)"); nl(api); }
+        else if (seq(g_line, "ver")) { out(api, "DOSIFY for FisixOS 0.4 (ReTerm, .fse, API v3)"); nl(api); }
         else if (seq(g_line, "cls")) api->clear_screen();
         else if (seq(g_line, "whoami")) { out(api, "fisix"); nl(api); }
         else if (seq(g_line, "hostname")) { out(api, "FISIXOS"); nl(api); }

@@ -1,0 +1,9 @@
+[package]
+name = "fisix"
+version = "0.1.0"
+edition = "2021"
+description = "Safe bindings to the FisixOS .fse API table (API v3), no_std, no alloc"
+license = "GPL-2.0"
+
+[lib]
+crate-type = ["rlib"]

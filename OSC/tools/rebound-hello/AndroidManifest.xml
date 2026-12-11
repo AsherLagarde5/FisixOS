@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Rebound Hello: the test Android 13 app for Rebound OS.
+     Target: API 33 (Android 13). No Play Services, no native code,
+     no permissions. If Rebound can ever run an Android app, this
+     is the first one it should run. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.asher.reboundhello"
+    android:versionCode="1"
+    android:versionName="1.0">
+    <uses-sdk android:minSdkVersion="24" android:targetSdkVersion="33" />
+    <application android:label="Rebound Hello">
+        <activity android:name=".MainActivity"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>

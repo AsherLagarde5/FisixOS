@@ -275,15 +275,16 @@ void net_init(void)
     if (!e1000_init(&info)) { s_print("[FisixOS] net: e1000 not found\n"); return; }
     if (!e1000_get_mac(g_mac)) return;
     g_ready = 1;
-    /* Static fallback first (QEMU user-net's usual .15), then DHCP
-       asynchronously in net_poll: the offer often arrives after the
-       first blocking wait would have timed out, and blocking the
-       whole boot on DHCP is wrong anyway. */
-    g_ip = mk_ip(10, 0, 2, 15); g_gw = mk_ip(10, 0, 2, 2);
+    /* REAL-HARDWARE FIRST: DHCP first, no static IP assumed.
+       g_ip stays 0 until a DHCP ACK arrives (see net_dhcp_poll).
+       Blocking the whole boot on DHCP is still wrong, so DHCP runs
+       asynchronously in net_poll. The old 10.0.2.15 static address
+       was QEMU user-net's usual .15 and is now ONLY a fallback via
+       net_use_static_fallback(), never the primary path. */
+    g_ip = 0; g_gw = 0;
     dhcp_send(1, 0, 0);
     g_dhcp_stage = 1;
-    s_print("[FisixOS] net: static ip ");
-    s_ip(g_ip); s_print(", dhcp discover sent\n");
+    s_print("[FisixOS] net: dhcp discover sent, no static IP yet\n");
 }
 static void net_dhcp_poll(uint8_t *f, uint32_t len)
 {
@@ -305,6 +306,12 @@ void net_poll(void)
     if (!g_ready) return;
     n = e1000_recv(buf, sizeof(buf));
     if (n > 0) { if (get16(buf+12)==0x0800 && buf[23]==17 && get16(buf+34+2)==68) { net_dhcp_poll(buf, (uint32_t)n); return; } if (dbg_frames < 20) { s_print("[net] poll frame len "); s_u32((uint32_t)n); s_print(" eth "); s_u32(get16(buf+12)); if (get16(buf+12)==0x0800 && n>=34) { s_print(" proto "); s_u32(buf[23]); s_print(" src "); s_ip(get_ip(buf+26)); s_print(" dst "); s_ip(get_ip(buf+30)); if (buf[23]==6 && n>=54) { s_print(" tcp flags "); s_u32(buf[47]); } if (buf[23]==17 && n>=42) { s_print(" udp "); s_u32(get16(buf+34)); s_print("->"); s_u32(get16(buf+36)); } } s_print("\n"); dbg_frames++; } handle_frame(buf, (uint32_t)n); }
+}
+void net_use_static_fallback(void)
+{
+    if (g_ip != 0) return;
+    g_ip = mk_ip(10, 0, 2, 15); g_gw = mk_ip(10, 0, 2, 2);
+    s_print("[FisixOS] net: static fallback 10.0.2.15 (QEMU user-net only)\n");
 }
 int net_has_ip(void) { return g_ready; }
 uint32_t net_ip(void) { return g_ip; }

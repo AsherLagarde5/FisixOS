@@ -22,9 +22,13 @@
 #include "drivers/syscall.h"
 #include "drivers/proc.h"
 #include "drivers/ring3.h"
+#include "lib/fisix_heap.h"
+#include "lib/fisix_libc.h"
+#include "drivers/dex.h"
 #include "drivers/gui.h"
 #include "drivers/lvgl_port.h"
 #include "drivers/lvgl_win8.h"
+#include "drivers/lvgl_rebound.h"
 #include "drivers/generic_boot.h"
 #include "drivers/i2c_hid.h"
 
@@ -258,6 +262,41 @@ void kernel_startup(const kernel_boot_info_t *boot_info)
     else
         debug_print("[FisixOS] ring3_init FAILED (ring-3 unavailable)\n");
 
+    /* Kernel heap: backed by the ring-3 frame allocator, so it
+       only exists when ring3_init succeeded. The self-check
+       allocates a small block and a near-page block (which
+       forces the heap to grab a second page), writes patterns,
+       verifies them, frees both, and checks the free list.
+       A failed init or self-check is reported, not fatal: the
+       kernel keeps booting on static state alone. */
+    if (ring3_ready()) {
+        if (fisix_heap_init_kernel() == 0) {
+            char *h1 = (char *)fisix_malloc(64);
+            char *h2 = (char *)fisix_malloc(4000);
+            int heap_ok = 0;
+            debug_print("[FisixOS] heap init OK, ");
+            debug_print_u64(fisix_heap_bytes_total());
+            debug_print(" bytes\n");
+            if (h1 && h2) {
+                fisix_memset(h1, 0xA5, 64);
+                fisix_memset(h2, 0x5A, 4000);
+                heap_ok = (h1[0] == (char)0xA5) &&
+                          (h1[63] == (char)0xA5) &&
+                          (h2[0] == (char)0x5A) &&
+                          (h2[3999] == (char)0x5A) &&
+                          (fisix_heap_check() == 0);
+            }
+            if (h1) fisix_free(h1);
+            if (h2) fisix_free(h2);
+            if (heap_ok)
+                debug_print("[FisixOS] heap self-check OK\n");
+            else
+                debug_print("[FisixOS] heap self-check FAILED\n");
+        } else {
+            debug_print("[FisixOS] heap init FAILED\n");
+        }
+    }
+
     /* Checkpoint 5: IDT */
     fb_stage("IDT INIT");
     debug_print("[FisixOS] Calling idt_init...\n");
@@ -274,6 +313,12 @@ void kernel_startup(const kernel_boot_info_t *boot_info)
            A failure is reported, not fatal: boot continues. */
         ring3_selftest();
     }
+    /* DEX self-test: runs every embedded Android test APK's
+       LAUNCHER activity in the mini-ART and reports the
+       TextView text on serial. Independent of ring-3: the
+       mini-ART is a plain interpreter, not a process. A
+       failure is reported, not fatal: boot continues. */
+    dex_selftest(debug_print);
     (void)proc_run_fse;
 
     /* Wi-Fi / network, step 1 only: DETECT, do not claim to connect.
@@ -547,8 +592,10 @@ void kernel_startup(const kernel_boot_info_t *boot_info)
         debug_print("[FisixOS] audio: PC speaker ready\n");
         audio_beep(660, 120);
         audio_beep(880, 120);
+#ifndef FISIX_NO_INTERNET_DRIVER
         e1000_init_kernel();
         net_init();
+#endif
     }
     {
         latitude5420_boot_t chk;
@@ -605,18 +652,36 @@ void kernel_startup(const kernel_boot_info_t *boot_info)
         if (gui_is_ready()) {
             fb_stage("GUI DRAW");
             gui_show_boot_logo();
-            /* LVGL Win8 Start screen IS the UI now, baked in
-             * (2026-11-19): no old-desktop fallback any more.
+#ifdef FISIX_MOBILE
+            debug_print("[FisixOS] Rebound OS mobile build -- touch-first, phone/tablet\n");
+#endif
+            /* LVGL GNOME-style shell IS the UI now, baked in
+             * (2026-11-19, restyled from Win8 tiles 2026-11-30):
+             * no old-desktop fallback any more.
              * gui.c still owns input, the cursor, and the app
-             * windows opened from a tile. */
+             * windows opened from an icon. */
+#ifdef FISIX_TERMINAL_ONLY
+            debug_print("[FisixOS] Terminal-only build: LVGL shell skipped, batch/serial terminal only\n");
+#else
             lvgl_port_init(boot_info->framebuffer_base, boot_info->framebuffer_width,
                            boot_info->framebuffer_height, boot_info->framebuffer_pitch);
+#ifdef FISIX_MOBILE
+            /* Rebound OS (mobile): the launcher shell — home screen,
+             * Glance feed and app drawer — instead of the GNOME
+             * desktop shell. Same LVGL stack, same app-open path. */
+            lvgl_rebound_init();
+            lvgl_rebound_show();
+            debug_print("[FisixOS] GUI_START LVGL Rebound launcher drawn\n");
+#else
             lvgl_win8_init();
             lvgl_win8_show();
-            debug_print("[FisixOS] GUI_START LVGL Win8 Start screen drawn\n");
+            debug_print("[FisixOS] GUI_START LVGL GNOME-style shell drawn\n");
+#endif
             while (1) {
                 gui_poll_input();
+#ifndef FISIX_NO_INTERNET_DRIVER
                 net_poll();
+#endif
                 if (g_hid_ready) {
                     xhci_hid_report_t rep;
                     int r = xhci_hid_poll(&rep);
@@ -668,6 +733,7 @@ void kernel_startup(const kernel_boot_info_t *boot_info)
                 lvgl_port_tick();
                 __asm__ volatile ("pause");
             }
+#endif /* FISIX_TERMINAL_ONLY */
         }
     }
     debug_print("[FisixOS] Entering idle loop (no framebuffer for GUI).\n");

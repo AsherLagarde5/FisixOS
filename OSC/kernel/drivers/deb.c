@@ -1189,6 +1189,11 @@ void deb_install_embedded(void)
     uint32_t len;
     char err[128];
     int i = 0;
+#ifdef FISIX_NO_LINUX_SUPPORT
+    /* --no-linux-support build: never install embedded .debs. */
+    g_embedded_done = 1;
+    return;
+#endif
     if (g_embedded_done) return;
     g_embedded_done = 1;
     while (deb_embedded_find(i, &data, &len) != 0) {

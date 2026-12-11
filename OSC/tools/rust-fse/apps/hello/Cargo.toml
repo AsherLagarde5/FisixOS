@@ -1,0 +1,10 @@
+[package]
+name = "fisix-hello"
+version = "0.1.0"
+edition = "2021"
+description = "Hello world .fse for FisixOS, written in Rust"
+license = "GPL-2.0"
+
+[dependencies]
+fisix = { path = "../../fisix" }
+

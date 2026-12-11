@@ -9,4 +9,10 @@
    register, so interrupt setup knows where the APIC lives. */
 typedef struct { uint64_t base; int enabled; uint32_t version; } apic_info_t;
 int apic_detect(apic_info_t *out);
+/* Real LAPIC timer, polling only: programs divide-by-16 and a large
+   initial count with the LVT timer masked, so it counts down without
+   delivering an interrupt. IOAPIC/LVT unmasking + interrupt delivery
+   is TODO, so do not claim a working APIC timer interrupt yet. */
+int apic_timer_init(void);
+uint32_t apic_timer_current(void);
 #endif

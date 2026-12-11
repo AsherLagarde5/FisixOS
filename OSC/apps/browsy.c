@@ -62,7 +62,7 @@ int fse_main(fisix_api_t *api)
 {
     int r, i, in_tag = 0, in_title = 0, in_skip = 0, link_no = 0;
     unsigned int n = 0, ti = 0;
-    out(api, "Browsy for FisixOS - local HTML reader");
+    out(api, "Browsy for FisixOS - Fisix port, local HTML only, not the full Windows browsybrowser");
     nl(api);
     out(api, "HTML file (blank = browsy://newtab): ");
     r = read_line(api, g_file, sizeof(g_file));

@@ -107,7 +107,7 @@ int fse_main(fisix_api_t *api)
     int r = api->file_read("SYSTEM\\PATH.TXT", g_path, sizeof(g_path));
     if (r < 0) r = api->file_read("fisixpath.txt", g_path, sizeof(g_path));
     if (r < 0) scpy(g_path, "SYSTEM/APPS;SYSTEM/DRIVERS");
-    out(api, "Pathify for FisixOS - PATH presets for Fisix, not Windows"); nl(api);
+    out(api, "Pathify for FisixOS - Fisix port, PATH presets for Fisix, not the full Windows Pathify"); nl(api);
     out(api, "1 List  2 Add  3 Remove#  4 Clean  5 Backup  6 Restore  7 Preset  8 Save  9 Locations  0 Exit"); nl(api);
     for (;;) {
         out(api, "pathify> ");

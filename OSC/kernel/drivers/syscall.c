@@ -94,11 +94,12 @@ uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_t a3, u
 }
 void syscall_init(void)
 {
-    /* Gate 0x80, present interrupt gate, DPL 0 for now: the kernel
-       runs in ring 0 and there is no ring-3 user mode, GDT, or
-       user stack yet, so a DPL-3 gate (0xEE) would be a lie until
-       that exists. Ring-3 programs cannot use int 0x80 until then. */
-    idt_set_gate(0x80, (uint64_t)syscall_entry, idt_current_cs(), 0x8E);
+    /* Gate 0x80, present interrupt gate, DPL 3: ring-3 user
+       mode now exists (GDT user segments + TSS, see ring3.c),
+       so a user program may use int 0x80 with the FisixOS
+       numbers. The Linux `syscall` instruction is the other
+       path (linux_syscall.c, Linux numbers). */
+    idt_set_gate(0x80, (uint64_t)syscall_entry, idt_current_cs(), 0xEE);
 }
 int syscall_selftest(void)
 {

@@ -45,7 +45,7 @@ int fse_main(fisix_api_t *api)
 {
     char line[256];
     int r;
-    api->print("Fisix Nano 0.1 - Ctrl-X save+exit, Ctrl-C exit without saving");
+    api->print("Fisix Nano 0.1 - Fisix editor, not GNU Nano - Ctrl-X save+exit, Ctrl-C exit without saving");
     api->print_newline();
     api->print("File to edit: ");
     r = read_line(api, g_file, sizeof(g_file));

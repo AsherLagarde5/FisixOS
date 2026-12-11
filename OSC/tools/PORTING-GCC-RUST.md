@@ -13,9 +13,15 @@ GCC and Rust running on your PC, producing FisixOS programs:
 - Rust: `tools/x86_64-unknown-fisix.json` is a custom Rust
   target (no_std, panic=abort, x86_64-unknown-none LLVM target),
   with a starter example in `tools/rust-fse-example.rs`.
-  Build it with rustc on the host, link with `fse.ld`,
-  then `make_fse.py` to get a `.fse`. A full `cargo` project
-  with a FisixOS std library is stage 2, below.
+  **2026-12-07: this is now a full Cargo project, not just a
+  starter — see `tools/rust-fse/` (workspace `fisix` API crate
+  + `apps/hello` + `apps/clipong`), built with
+  `./build.sh hello|clipong`. It needs nightly Rust +
+  rust-src (`-Zbuild-std=core -Zjson-target-spec`), and the
+  target JSON was fixed for rustc 1.100+ (`stack-protector` ->
+  `supports-stack-protector`, int-width fields are numbers now,
+  data-layout needs `i128:128`). A full Rust *std* for
+  FisixOS is still stage 2, below — this is no_std only.
 
 Both are tested the same way in this change: copy the `.fse`
 to the FisixOS disk/ESP, boot FisixOS, log in, then in the

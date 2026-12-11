@@ -2478,11 +2478,11 @@ static int fisix_ram_check_and_copy(void)
      * is skipped, not fatal, because the GUI also has embedded
      * copies in the kernel. */
     {
-        static const CHAR16 nb[] = { '\\','b','r','o','w','s','y','.','f','s','e',0 }; static const CHAR16 nc[] = { '\\','c','l','i','p','o','n','g','.','f','s','e',0 }; static const CHAR16 nn[] = { '\\','n','a','n','o','.','f','s','e',0 }; static const CHAR16 np[] = { '\\','p','a','t','h','i','f','y','.','f','s','e',0 }; static const CHAR16 nr[] = { '\\','r','e','t','e','r','m','.','f','s','e',0 }; static const CHAR16 nz[] = { '\\','z','.','f','s','e',0 };
-        const CHAR16 *names[6] = { nb, nc, nn, np, nr, nz };
-        static const char *anames[6] = { "browsy", "clipong", "nano", "pathify", "reterm", "z" };
+        static const CHAR16 nb[] = { '\\','b','r','o','w','s','y','.','f','s','e',0 }; static const CHAR16 nc[] = { '\\','c','l','i','p','o','n','g','.','f','s','e',0 }; static const CHAR16 nn[] = { '\\','n','a','n','o','.','f','s','e',0 }; static const CHAR16 np[] = { '\\','p','a','t','h','i','f','y','.','f','s','e',0 }; static const CHAR16 nr[] = { '\\','r','e','t','e','r','m','.','f','s','e',0 };
+        const CHAR16 *names[5] = { nb, nc, nn, np, nr };
+        static const char *anames[5] = { "browsy", "clipong", "nano", "pathify", "reterm" };
         uint64_t ram_base = 0x500000ULL; int k;
-        for (k = 0; k < 6; k++) {
+        for (k = 0; k < 5; k++) {
             EFI_FILE_PROTOCOL *f = 0; uint8_t *dst = (uint8_t *)(uintptr_t)ram_base; UINTN total_read = 0;
             if (!terminal_open_file(names[k], EFI_FILE_MODE_READ, 0, &f)) continue;
             for (;;) { UINTN chunk = 4096; EFI_STATUS rs = f->Read(f, &chunk, dst + total_read); if (EFI_ERROR(rs) || chunk == 0) break; total_read += chunk; }
@@ -2530,10 +2530,20 @@ static int fisix_ram_check_and_copy(void)
      cannot hold 32 FPS in 32 colors fails. If there is no
      Stall or no TSC, FPS cannot be measured: it prints a
      warning and passes rather than bricking the boot. */
+#ifdef FISIX_LEGACY
+/* --legacy build: old hardware. Halve the RAM/disk floors and
+ * let a slow framebuffer boot anyway (FPS is a warning, not a
+ * failure, below). */
+#define FISIX_MIN_RAM_BYTES (64ULL * 1024ULL * 1024ULL)
+#define FISIX_MIN_DISK_BYTES (512ULL * 1024ULL * 1024ULL)
+#define FISIX_MIN_COLORS 32
+#define FISIX_MIN_FPS 32
+#else
 #define FISIX_MIN_RAM_BYTES (128ULL * 1024ULL * 1024ULL)
 #define FISIX_MIN_DISK_BYTES (1024ULL * 1024ULL * 1024ULL)
 #define FISIX_MIN_COLORS 32
 #define FISIX_MIN_FPS 32
+#endif
 
 static uint64_t fisix_minreq_total_ram(void)
 {
@@ -2642,11 +2652,19 @@ static int fisix_check_minimum_requirements(void)
     ram = fisix_minreq_total_ram();
     install_u64_to_ascii(ram / (1024 * 1024), num, sizeof(num));
     terminal_write_ascii("  RAM: "); terminal_write_ascii(num); terminal_write_ascii_line(" MB (need 128 MB)");
+#ifdef FISIX_LEGACY
+    if (ram < FISIX_MIN_RAM_BYTES) { terminal_write_ascii_line("  FAIL: need at least 64 MB RAM (legacy mode)"); serial_mark("MINREQ_FAIL_RAM"); ok = 0; }
+#else
     if (ram < FISIX_MIN_RAM_BYTES) { terminal_write_ascii_line("  FAIL: need at least 128 MB RAM"); serial_mark("MINREQ_FAIL_RAM"); ok = 0; }
+#endif
     disk = fisix_minreq_largest_disk_bytes();
     install_u64_to_ascii(disk / (1024 * 1024), num, sizeof(num));
     terminal_write_ascii("  Largest disk: "); terminal_write_ascii(num); terminal_write_ascii_line(" MB (need 1 GB)");
+#ifdef FISIX_LEGACY
+    if (disk < FISIX_MIN_DISK_BYTES) { terminal_write_ascii_line("  FAIL: need a disk of at least 512 MB (legacy mode)"); serial_mark("MINREQ_FAIL_DISK"); ok = 0; }
+#else
     if (disk < FISIX_MIN_DISK_BYTES) { terminal_write_ascii_line("  FAIL: need a disk of at least 1 GB"); serial_mark("MINREQ_FAIL_DISK"); ok = 0; }
+#endif
     cpu_ok = fisix_minreq_cpu_ok();
     terminal_write_ascii_line(cpu_ok ? "  CPU: 64-bit x86 (long mode) OK" : "  FAIL: CPU is not 64-bit x86 (no long mode)");
     if (!cpu_ok) { serial_mark("MINREQ_FAIL_CPU"); ok = 0; }
@@ -2656,7 +2674,11 @@ static int fisix_check_minimum_requirements(void)
     if (colors < FISIX_MIN_COLORS) { terminal_write_ascii_line("  FAIL: display must support at least 32 colors"); serial_mark("MINREQ_FAIL_COLORS"); ok = 0; }
     fps = fisix_minreq_fps_ok();
     if (fps < 0) terminal_write_ascii_line("  FPS: could not measure (no timer), continuing");
+#ifdef FISIX_LEGACY
+    else if (fps == 0) { terminal_write_ascii_line("  FPS: below 32 FPS (legacy mode, continuing anyway)"); }
+#else
     else if (fps == 0) { terminal_write_ascii_line("  FAIL: GPU must render 32 colors at a solid 32 FPS"); serial_mark("MINREQ_FAIL_FPS"); ok = 0; }
+#endif
     else terminal_write_ascii_line("  FPS: 32 colors at 32 FPS OK");
     if (!ok) {
         terminal_write_ascii_line("DOES NOT MEET MINIMUM REQUIREMENTS - FisixOS will not boot on this machine.");
@@ -2678,7 +2700,11 @@ static int boot_run_menu(void)
         boot_clear_screen();
         serial_mark("BOOT_MENU");
         boot_scan_all();
+#ifdef FISIX_MOBILE
+        terminal_write_ascii_line("Rebound OS Bootloader");
+#else
         terminal_write_ascii_line("FisixOS Bootloader");
+#endif
         terminal_write_ascii_line("==================");
         if (boot_boot_fs >= 0) {
             char tmp[64]; size_t k = 0; const char *pre = "Booted from Disk ";

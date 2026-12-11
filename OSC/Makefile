@@ -10,7 +10,31 @@ CFLAGS    = -ffreestanding -O2 -Wall -Wextra -m64 -mno-red-zone \
             -fno-stack-protector -fpic -fshort-wchar \
             -Iboot -Ikernel -Ikernel/drivers -Ikernel/drivers/system \
             -Ithird_party/lvgl -Ithird_party/lvgl/src \
-            -I/usr/include/efi -I/usr/include/efi/x86_64
+            -I/usr/include/efi -I/usr/include/efi/x86_64 \
+            $(EXTRA_CFLAGS)
+# Extra flags from build.sh (Rebound OS options). Empty by default.
+EXTRA_CFLAGS ?=
+
+# === Rebound OS build options (see build.sh and docs/REBOUND-OS.md) ===
+# FISIX_NO_LINUX_SUPPORT=1: runtime-disable Linux ELF/.deb support
+#   (deb command, GUI bridge, embedded .deb install, ring-3 ELF
+#   loader all refuse; the deb/ring3 code stays compiled in
+#   because ring-3's ELF loader shares it -- see docs).
+# FISIX_NO_DOS_SUPPORT=1: drop Caramel DOS emulation (caramel.c
+#   has no callers outside itself, so it is simply not compiled).
+# FISIX_NO_INTERNET_DRIVER=1: drop the e1000 driver + net.c.
+FISIX_NO_LINUX_SUPPORT ?= 0
+FISIX_NO_DOS_SUPPORT ?= 0
+FISIX_NO_INTERNET_DRIVER ?= 0
+# ISO volume label: "FISIXOS" normally, "REBOUND" for --mobile.
+ISO_LABEL ?= FISIXOS
+
+# === Safety gate for `make death` (Asher, 2026-12-07) ===
+# `make death` is a joke/prank target that loops forever creating
+# MWAHAHA_*.txt files. It is DISABLED by default so it can't run
+# by accident. To run it, edit this line in this Makefile and set
+# DEATH_ENABLED = 1, then run `make death` again.
+DEATH_ENABLED ?= 0
 
 # === LVGL (MIT, v9.3.0, vendored in third_party/lvgl) ===
 # LVGL is the UI, permanently baked in (2026-11-19, Asher's call):
@@ -25,6 +49,15 @@ LVGL_OBJS   := $(LVGL_C_SRCS:.c=.o)
 # === Sources ===
 KERNEL_C_SRCS   := $(shell find kernel -name '*.c' 2>/dev/null)
 KERNEL_ASM_SRCS := $(shell find kernel -name '*.S' 2>/dev/null)
+# Rebound OS exclusions (see above): Caramel has no outside
+# callers, so it drops out cleanly. e1000/net drop out together
+# with the kernel.c call guards (FISIX_NO_INTERNET_DRIVER).
+ifeq ($(FISIX_NO_DOS_SUPPORT),1)
+KERNEL_C_SRCS := $(filter-out %/caramel.c,$(KERNEL_C_SRCS))
+endif
+ifeq ($(FISIX_NO_INTERNET_DRIVER),1)
+KERNEL_C_SRCS := $(filter-out %/e1000.c %/net.c,$(KERNEL_C_SRCS))
+endif
 KERNEL_OBJS     := $(KERNEL_C_SRCS:.c=.o) $(KERNEL_ASM_SRCS:.S=.o) $(LVGL_OBJS)
 KERNEL_RUNTIME_OBJS := $(filter-out kernel/drivers/eosfs.o kernel/drivers/accounts.o,$(KERNEL_OBJS))
 
@@ -146,7 +179,7 @@ iso: $(ESP_IMG)
 	echo "\EFI\BOOT\BOOTX64.EFI" > $(ISO_DIR)/startup.nsh
 	mcopy -i $(ISO_DIR)/esp.img $(ISO_DIR)/startup.nsh ::/startup.nsh
 	xorriso -as mkisofs \
-		-V "FISIXOS" \
+		-V "$(ISO_LABEL)" \
 		-R -J \
 		-e esp.img \
 		-no-emul-boot \
@@ -188,6 +221,13 @@ clean:
 	       $(KERNEL_OBJS) $(EFI_OBJ) $(INSTALLED_OBJ) $(EFI_ELF) $(INSTALLED_ELF) $(KERNEL_ELF) $(KERNEL_BIN)
 
 death:
+	@if [ "$(DEATH_ENABLED)" != "1" ]; then \
+		echo "make death is DISABLED for safety."; \
+		echo "To enable it, edit this Makefile and set DEATH_ENABLED = 1,"; \
+		echo "then run 'make death' again."; \
+		echo "It loops forever creating MWAHAHA_*.txt files with EVILTEXT."; \
+		exit 1; \
+	fi
 	@echo "You have been terminatered."
 	@while true; do \
 		randstr=$$(tr -dc 'A-Za-z0-9' </dev/urandom | head -c 12); \

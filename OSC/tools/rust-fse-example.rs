@@ -1,9 +1,8 @@
 // Rust .fse example, no_std, for target x86_64-unknown-fisix.
-// Build (on a host with Rust installed):
-//   rustc --target tools/x86_64-unknown-fisix.json --crate-type lib \
-//     -C link-arg=-Ttools/fse.ld -C panic=abort \
-//     --emit=obj tools/rust-fse-example.rs -o rust-hello.o
-// Then link + make_fse.py as in tools/PORTING-GCC-RUST.md.
+// NOTE 2026-12-07: the old one-line rustc command in this comment
+// no longer works on rustc 1.100+ (stable refuses custom targets,
+// and the JSON schema changed). Use the Cargo project instead:
+//   cd tools/rust-fse && ./build.sh hello
 // This file is a starter, not a full Cargo project yet: Cargo
 // running on FisixOS, and a full Rust std for FisixOS, both need
 // the kernel syscall ABI in PORTING-GCC-RUST.md first.

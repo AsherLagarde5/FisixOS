@@ -15,9 +15,14 @@
 #include "proc.h"
 #include "fse_embedded.h"
 #include "deb.h"
+#include "playemu.h"
+#include "apk.h"
+#include "dex.h"
+#include "apk_embedded.h"
 #include "logo_embedded.h"
 #include "lvgl_port.h"
 #include "lvgl_win8.h"
+#include "lvgl_rebound.h"
 static void gui_run_fse(const char *name);
 
 static uint32_t *gui_fb = 0;
@@ -45,7 +50,12 @@ static int gui_pointer_held = 0;
 int gui_pointer_down(void) { return gui_pointer_held; }
 static void gui_lvgl_resume_if_suspended(void)
 {
-    if (lvgl_port_is_suspended()) lvgl_win8_resume();
+    if (!lvgl_port_is_suspended()) return;
+#ifdef FISIX_MOBILE
+    lvgl_rebound_resume();
+#else
+    lvgl_win8_resume();
+#endif
 }
 static void gui_lvgl_feed_release(void)
 {
@@ -1016,6 +1026,11 @@ static int gui_deb_is(const char *s)
 }
 static void gui_deb_cmd(void)
 {
+#ifdef FISIX_NO_LINUX_SUPPORT
+    gui_term_push("LINUX SUPPORT DISABLED");
+    gui_term_push("IN THIS BUILD");
+    return;
+#else
     const char *arg = gui_input + 3;
     char err[128], info[512];
     int r;
@@ -1092,19 +1107,178 @@ static void gui_deb_cmd(void)
         return;
     }
     gui_term_push("UNKNOWN DEB COMMAND");
+#endif /* FISIX_NO_LINUX_SUPPORT */
+}
+/* `playemu` terminal command (see docs/ANDROID13.md, PlayEmu).
+ * No arguments = status; `playemu on` / `playemu off` toggles the
+ * fake Google Play Services. Text is in capitals: the GUI font
+ * only has A-Z, 0-9 and a few punctuation marks. */
+static int gui_playemu_is(const char *s)
+{
+    return (s[0] == 'p' || s[0] == 'P') && (s[1] == 'l' || s[1] == 'L') &&
+           (s[2] == 'a' || s[2] == 'A') && (s[3] == 'y' || s[3] == 'Y') &&
+           (s[4] == 'e' || s[4] == 'E') && (s[5] == 'm' || s[5] == 'M') &&
+           (s[6] == 'u' || s[6] == 'U') && (s[7] == 0 || s[7] == ' ');
+}
+static void gui_playemu_cmd(void)
+{
+    const char *arg = gui_input + 7;
+    while (*arg == ' ') arg++;
+    if (!*arg) {
+        if (playemu_is_enabled()) {
+            gui_term_push("PLAYEMU ON - GMS 24.22.12");
+            gui_term_push("FAKE, LOCAL ONLY - NO GOOGLE");
+            gui_term_push("AVAILABILITY: SUCCESS");
+        } else {
+            gui_term_push("PLAYEMU OFF");
+            gui_term_push("APPS SEE NO PLAY SERVICES");
+            gui_term_push("AVAILABILITY: MISSING");
+        }
+        return;
+    }
+    if ((arg[0] == 'o' || arg[0] == 'O') && (arg[1] == 'n' || arg[1] == 'N')) {
+        playemu_enable(1);
+        gui_term_push("PLAYEMU ON");
+        return;
+    }
+    if ((arg[0] == 'o' || arg[0] == 'O') && (arg[1] == 'f' || arg[1] == 'F')) {
+        playemu_enable(0);
+        gui_term_push("PLAYEMU OFF");
+        return;
+    }
+    gui_term_push("PLAYEMU ON OFF - STATUS");
+}
+/* `apk` terminal command (see docs/ANDROID13.md, stages 2/2b).
+ * Works on the APKs baked into the kernel by
+ * tools/embed_apk.py: `apk list` shows them with verdicts,
+ * `apk info <package>` describes one, `apk run <package>`
+ * executes its LAUNCHER activity in the mini-ART and prints
+ * the TextView text the app put on screen. */
+static uint8_t gui_apk_dex_buf[DEX_MAX_SIZE];
+static int gui_apk_streq(const char *a, const char *b)
+{
+    while (*a && *a == *b) { a++; b++; }
+    return *a == 0 && *b == 0;
+}
+/* Find an embedded APK by package name. Returns the index, or -1. */
+static int gui_apk_find_pkg(const char *pkg, apk_info_t *info)
+{
+    int i;
+    for (i = 0; i < apk_embedded_count(); i++) {
+        const uint8_t *data;
+        uint32_t len = 0;
+        if (!apk_embedded_find(i, &data, &len)) break;
+        if (apk_parse(data, len, info) != APK_OK) continue;
+        if (gui_apk_streq(info->package, pkg)) return i;
+    }
+    return -1;
+}
+static void gui_apk_cmd(void)
+{
+    const char *arg = gui_input + 3;
+    apk_info_t info;
+    char desc[512];
+    int i;
+    while (*arg == ' ') arg++;
+    if (!*arg) {
+        gui_term_push("APK LIST INFO RUN");
+        return;
+    }
+    if ((arg[0] == 'l' || arg[0] == 'L')) {
+        if (apk_embedded_count() == 0) {
+            gui_term_push("NO APKS EMBEDDED");
+            return;
+        }
+        for (i = 0; i < apk_embedded_count(); i++) {
+            const uint8_t *data;
+            uint32_t len = 0;
+            if (!apk_embedded_find(i, &data, &len)) break;
+            if (apk_parse(data, len, &info) != APK_OK) continue;
+            apk_describe(&info, desc, sizeof(desc));
+            gui_deb_push_lines(desc);
+            if (playemu_is_enabled() && info.needs_play_services) {
+                gui_term_push("PLAYEMU: COVERED");
+            }
+        }
+        return;
+    }
+    if ((arg[0] == 'i' || arg[0] == 'I') && (arg[1] == 'n' || arg[1] == 'N') &&
+        (arg[2] == 'f' || arg[2] == 'F')) {
+        const char *name = arg + 4;
+        while (*name == ' ') name++;
+        if (!*name) { gui_term_push("APK INFO <PACKAGE>"); return; }
+        if (gui_apk_find_pkg(name, &info) < 0) {
+            gui_term_push("APK NOT FOUND");
+            return;
+        }
+        apk_describe(&info, desc, sizeof(desc));
+        gui_deb_push_lines(desc);
+        if (info.needs_play_services) {
+            if (playemu_is_enabled())
+                gui_term_push("PLAYEMU: COVERED");
+            else
+                gui_term_push("PLAYEMU: OFF - NEEDS PLAY");
+        }
+        return;
+    }
+    if ((arg[0] == 'r' || arg[0] == 'R') && (arg[1] == 'u' || arg[1] == 'U')) {
+        const char *name = arg + 3;
+        const uint8_t *data;
+        uint32_t len = 0, dex_len = 0;
+        const char *act = 0;
+        char text[256];
+        int idx, a, rc;
+        while (*name == ' ') name++;
+        if (!*name) { gui_term_push("APK RUN <PACKAGE>"); return; }
+        idx = gui_apk_find_pkg(name, &info);
+        if (idx < 0) { gui_term_push("APK NOT FOUND"); return; }
+        if (!apk_embedded_find(idx, &data, &len)) {
+            gui_term_push("APK NOT FOUND");
+            return;
+        }
+        for (a = 0; a < info.activity_count; a++) {
+            if (info.activity_launcher[a]) {
+                act = info.activities[a];
+                break;
+            }
+        }
+        if (!act && info.activity_count > 0) act = info.activities[0];
+        if (!act) { gui_term_push("NO ACTIVITY IN APK"); return; }
+        rc = apk_extract_file(data, len, "classes.dex",
+                              gui_apk_dex_buf, sizeof(gui_apk_dex_buf),
+                              &dex_len);
+        if (rc != APK_OK) { gui_term_push("NO CLASSES.DEX"); return; }
+        rc = dex_run_activity(gui_apk_dex_buf, dex_len, act,
+                              text, sizeof(text));
+        if (rc != DEX_OK) {
+            gui_term_push("DEX FAIL:");
+            gui_deb_push_lines(dex_last_error());
+            return;
+        }
+        gui_term_push("RAN:");
+        gui_deb_push_lines(text);
+        return;
+    }
+    gui_term_push("UNKNOWN APK COMMAND");
+}
+static int gui_apk_is(const char *s)
+{
+    return (s[0] == 'a' || s[0] == 'A') && (s[1] == 'p' || s[1] == 'P') &&
+           (s[2] == 'k' || s[2] == 'K') && (s[3] == 0 || s[3] == ' ');
 }
 static void gui_term_exec(void)
 {
     if (!gui_strlen(gui_input)) return;
+    if (gui_playemu_is(gui_input)) { gui_playemu_cmd(); return; }
+    if (gui_apk_is(gui_input)) { gui_apk_cmd(); return; }
     if (gui_deb_is(gui_input)) { gui_deb_cmd(); return; }
-    if (gui_input[0]=='B' || gui_input[0]=='b' || gui_input[0]=='R' || gui_input[0]=='r' || gui_input[0]=='N' || gui_input[0]=='n' || gui_input[0]=='P' || gui_input[0]=='p' || gui_input[0]=='C' || gui_input[0]=='c' || gui_input[0]=='Z' || gui_input[0]=='z') {
+    if (gui_input[0]=='B' || gui_input[0]=='b' || gui_input[0]=='R' || gui_input[0]=='r' || gui_input[0]=='N' || gui_input[0]=='n' || gui_input[0]=='P' || gui_input[0]=='p' || gui_input[0]=='C' || gui_input[0]=='c') {
         const char *nm=gui_input; if ((nm[0]=='R' || nm[0]=='r') && (nm[1]=='U' || nm[1]=='u') && (nm[2]=='N' || nm[2]=='n') && nm[3]==' ') nm+=4;
         if ((nm[0]=='B' || nm[0]=='b') && (nm[1]=='R' || nm[1]=='r')) gui_run_fse("BROWSY");
         else if ((nm[0]=='R' || nm[0]=='r') && (nm[1]=='E' || nm[1]=='e')) gui_run_fse("RETERM");
         else if ((nm[0]=='N' || nm[0]=='n') && (nm[1]=='A' || nm[1]=='a')) gui_run_fse("NANO");
         else if ((nm[0]=='P' || nm[0]=='p') && (nm[1]=='A' || nm[1]=='a')) gui_run_fse("PATHIFY");
         else if ((nm[0]=='C' || nm[0]=='c') && (nm[1]=='L' || nm[1]=='l')) gui_run_fse("CLIPONG");
-        else if ((nm[0]=='Z' || nm[0]=='z') && nm[1]==0) gui_run_fse("Z");
         else gui_term_push("UNKNOWN - TRY HELP");
         return;
     }
@@ -1217,7 +1391,6 @@ void gui_mouse_click(int left_down)
         if (gui_inside(gui_mx,gui_my,wx+24,wy+172,300,32)) { gui_open_app("NANO"); gui_draw_window_only(); return; }
         if (gui_inside(gui_mx,gui_my,wx+24,wy+208,300,32)) { gui_open_app("PATHIFY"); gui_draw_window_only(); return; }
         if (gui_inside(gui_mx,gui_my,wx+24,wy+244,160,32)) { gui_open_app("RETERM"); gui_draw_window_only(); return; }
-        if (gui_inside(gui_mx,gui_my,wx+184,wy+244,160,32)) { gui_open_app("Z"); gui_draw_window_only(); return; }
     }
     if (gui_mode==MODE_CLOCK && gui_inside(gui_mx,gui_my,wx+24,wy+208,200,32)) { gui_draw_content_only(); return; }
     gui_draw_content_only();

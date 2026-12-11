@@ -21,6 +21,7 @@
 #include "deb_gui.h"
 #include "lvgl_port.h"
 #include "lvgl_win8.h"
+#include "lvgl_rebound.h"
 
 #include "lvgl.h"
 
@@ -323,7 +324,11 @@ static void xcalc_back_event(lv_event_t *e)
     (void)e;
     if (xcalc_start_scr) {
         lv_screen_load(xcalc_start_scr);
+#ifdef FISIX_MOBILE
+        lvgl_rebound_show();
+#else
         lvgl_win8_show();
+#endif
     }
     xcalc_scr = 0;
     xcalc_disp = 0;

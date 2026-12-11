@@ -5,9 +5,14 @@
  * project jump_to_user_mode (iretq, CS 0x23 / SS 0x1B), both
  * ported to C here; no code copied verbatim, no profanity.
  *
- * Freestanding: no libc, no heap. All state is static.
+ * Freestanding: no hosted libc. String/memory helpers come
+ * from the kernel's minimal libc (kernel/lib/fisix_libc.h),
+ * and the kernel heap lives in kernel/lib/fisix_heap.h; the
+ * frame allocator below is what backs that heap. All other
+ * state is static.
  */
 #include "ring3.h"
+#include "lib/fisix_libc.h"
 #include "linux_syscall.h"
 #include "deb.h"
 #include "deb_embedded.h"
@@ -76,26 +81,12 @@ static void r3_print_hex(uint64_t v)
     }
 }
 
-/* ---------- local memory helpers (no libc) ---------- */
-static void r3_memset(void *dst, uint8_t v, uint64_t n)
-{
-    uint8_t *d = (uint8_t *)dst;
-    uint64_t i;
-    for (i = 0; i < n; i++) d[i] = v;
-}
-static void r3_memcpy(void *dst, const void *src, uint64_t n)
-{
-    uint8_t *d = (uint8_t *)dst;
-    const uint8_t *s = (const uint8_t *)src;
-    uint64_t i;
-    for (i = 0; i < n; i++) d[i] = s[i];
-}
-static uint32_t r3_strlen(const char *s)
-{
-    uint32_t n = 0;
-    while (s && s[n]) n++;
-    return n;
-}
+/* ---------- local memory helpers ----------
+ * String/memory work is the shared kernel libc now
+ * (kernel/lib/fisix_libc.h): fisix_memset / fisix_memcpy /
+ * fisix_strlen / fisix_strlcpy / fisix_strlcat. The old
+ * private r3_memset / r3_memcpy / r3_strlen / r3_strcpy /
+ * r3_strcat are gone; call sites below use the shared ones. */
 
 /* ---------- MSRs ---------- */
 #define MSR_EFER 0xC0000080u
@@ -184,7 +175,7 @@ static void ring3_gdt_init(void)
      * fire in ring 3. iomap_base = size of the TSS means "no
      * I/O permission bitmap": user code cannot use in/out at
      * all (any attempt faults with #GP). */
-    r3_memset(&g_tss, 0, sizeof(g_tss));
+    fisix_memset(&g_tss, 0, sizeof(g_tss));
     g_tss.rsp0 = (uint64_t)(uintptr_t)(g_irq_stack + sizeof(g_irq_stack));
     g_tss.iomap_base = (uint16_t)sizeof(g_tss);
 }
@@ -302,7 +293,7 @@ static void r3_invlpg(uint64_t vaddr)
 static uint64_t r3_alloc_zeroed_frame(void)
 {
     uint64_t f = ring3_alloc_frame();
-    if (f) r3_memset(ring3_phys_to_ptr(f), 0, 4096);
+    if (f) fisix_memset(ring3_phys_to_ptr(f), 0, 4096);
     return f;
 }
 
@@ -812,14 +803,6 @@ static int r3_phdr(const uint8_t *data, uint32_t len, uint32_t idx,
     return 0;
 }
 
-static void r3_strcpy(char *dst, const char *src, uint32_t cap)
-{
-    uint32_t i = 0;
-    if (!cap) return;
-    while (src[i] && i + 1 < cap) { dst[i] = src[i]; i++; }
-    dst[i] = 0;
-}
-
 /* Unmap + free every user page from the previous run, so the
  * next process starts with a clean address space. */
 static void ring3_clear_user(void)
@@ -860,14 +843,6 @@ static int r3_write_bytes(uint64_t vaddr, const void *src, uint64_t n)
     return 0;
 }
 
-static void r3_strcat(char *dst, const char *src, uint32_t cap)
-{
-    uint32_t i = r3_strlen(dst), j = 0;
-    if (!cap) return;
-    while (src[j] && i + 1 < cap) { dst[i++] = src[j++]; }
-    dst[i] = 0;
-}
-
 /* Map every PT_LOAD segment of the ELF at (base + p_vaddr):
  * per-page frames, file bytes copied, .bss zeroed. base is 0
  * for a static ET_EXEC, RING3_DYN_MAIN_BASE /
@@ -895,7 +870,7 @@ static int r3_load_segments(const uint8_t *data, uint32_t len,
             max_vaddr = base + ph.vaddr + ph.memsz;
     }
     if (min_vaddr == 0xFFFFFFFFFFFFFFFFull || max_vaddr <= min_vaddr) {
-        if (err) r3_strcpy(err, "ELF has no PT_LOAD segments", err_cap);
+        if (err) (void)fisix_strlcpy(err, "ELF has no PT_LOAD segments", err_cap);
         return -1;
     }
     *seg_count = 0;
@@ -938,13 +913,13 @@ static int r3_load_segments(const uint8_t *data, uint32_t len,
             } else {
                 frame = ring3_alloc_frame();
                 if (!frame) {
-                    if (err) r3_strcpy(err, "out of frames loading ELF", err_cap);
+                    if (err) (void)fisix_strlcpy(err, "out of frames loading ELF", err_cap);
                     return -1;
                 }
-                r3_memset(ring3_phys_to_ptr(frame), 0, 4096);
+                fisix_memset(ring3_phys_to_ptr(frame), 0, 4096);
                 if (ring3_map_page(g_pml4_phys, p, frame, flags) != 0) {
                     ring3_free_frame(frame);
-                    if (err) r3_strcpy(err, "page map failed loading ELF", err_cap);
+                    if (err) (void)fisix_strlcpy(err, "page map failed loading ELF", err_cap);
                     return -1;
                 }
             }
@@ -956,10 +931,10 @@ static int r3_load_segments(const uint8_t *data, uint32_t len,
                 uint64_t file_off = offset + (lo - vaddr);
                 uint64_t dst_off = lo - p;
                 if (file_off + (hi - lo) > len) {
-                    if (err) r3_strcpy(err, "PT_LOAD past end of file", err_cap);
+                    if (err) (void)fisix_strlcpy(err, "PT_LOAD past end of file", err_cap);
                     return -1;
                 }
-                r3_memcpy((uint8_t *)ring3_phys_to_ptr(frame) + dst_off,
+                fisix_memcpy((uint8_t *)ring3_phys_to_ptr(frame) + dst_off,
                           data + file_off, hi - lo);
             }
             /* .bss bytes in this page (only needed for a reused
@@ -969,7 +944,7 @@ static int r3_load_segments(const uint8_t *data, uint32_t len,
                 zhi = p + 4096 < vaddr + memsz ? p + 4096
                                                : vaddr + memsz;
                 if (zhi > zlo)
-                    r3_memset((uint8_t *)ring3_phys_to_ptr(frame) + (zlo - p),
+                    fisix_memset((uint8_t *)ring3_phys_to_ptr(frame) + (zlo - p),
                               0, zhi - zlo);
             }
         }
@@ -995,18 +970,24 @@ int ring3_load_elf(const uint8_t *data, uint32_t len,
     int seg_count = 0;
     r3_phdr_t ph;
     if (!data || !proc) {
-        if (err) r3_strcpy(err, "null argument", err_cap);
+        if (err) (void)fisix_strlcpy(err, "null argument", err_cap);
         return -1;
     }
+#ifdef FISIX_NO_LINUX_SUPPORT
+    /* --no-linux-support build: the Linux ELF loader refuses
+     * every binary instead of running it. */
+    if (err) (void)fisix_strlcpy(err, "Linux support disabled in this build", err_cap);
+    return -1;
+#endif
     if (!g_hw_ready && !g_pml4_phys) {
         /* The host test builds the page tables without the
          * hardware bring-up; the kernel always has both. */
-        if (err) r3_strcpy(err, "ring-3 page tables not set up", err_cap);
+        if (err) (void)fisix_strlcpy(err, "ring-3 page tables not set up", err_cap);
         return -1;
     }
     kind = deb_elf_classify(data, len, reason, sizeof(reason));
     if (kind != DEB_ELF_STATIC && kind != DEB_ELF_DYNAMIC) {
-        if (err) r3_strcpy(err, reason[0] ? reason : "not a static or dynamic x86-64 ELF", err_cap);
+        if (err) (void)fisix_strlcpy(err, reason[0] ? reason : "not a static or dynamic x86-64 ELF", err_cap);
         return -1;
     }
     phnum = r3_rd16(data + 56);
@@ -1036,14 +1017,14 @@ int ring3_load_elf(const uint8_t *data, uint32_t len,
             }
         }
         if (!found) {
-            if (err) r3_strcpy(err, "dynamic ELF has no PT_INTERP", err_cap);
+            if (err) (void)fisix_strlcpy(err, "dynamic ELF has no PT_INTERP", err_cap);
             return -1;
         }
         if (deb_resolve_lib_path(interp_path, &interp_data,
                                  &interp_len) != DEB_OK) {
             if (err) {
-                r3_strcpy(err, "interpreter not installed: ", err_cap);
-                r3_strcat(err, interp_path, err_cap);
+                (void)fisix_strlcpy(err, "interpreter not installed: ", err_cap);
+                (void)fisix_strlcat(err, interp_path, err_cap);
             }
             return -1;
         }
@@ -1052,7 +1033,7 @@ int ring3_load_elf(const uint8_t *data, uint32_t len,
         if (interp_kind == DEB_ELF_NOT_ELF ||
             interp_kind == DEB_ELF_OTHER ||
             interp_kind == DEB_ELF_FSE) {
-            if (err) r3_strcpy(err, "interpreter is not a loadable x86-64 ELF", err_cap);
+            if (err) (void)fisix_strlcpy(err, "interpreter is not a loadable x86-64 ELF", err_cap);
             return -1;
         }
         main_base = RING3_DYN_MAIN_BASE;
@@ -1108,16 +1089,16 @@ int ring3_load_elf(const uint8_t *data, uint32_t len,
              p < RING3_USER_STACK_TOP; p += 4096) {
             uint64_t frame = ring3_alloc_frame();
             if (!frame) {
-                if (err) r3_strcpy(err, "out of frames for user stack", err_cap);
+                if (err) (void)fisix_strlcpy(err, "out of frames for user stack", err_cap);
                 ring3_clear_user();
                 return -1;
             }
-            r3_memset(ring3_phys_to_ptr(frame), 0, 4096);
+            fisix_memset(ring3_phys_to_ptr(frame), 0, 4096);
             if (ring3_map_page(g_pml4_phys, p, frame,
                                RING3_PTE_US | RING3_PTE_RW |
                                RING3_PTE_NX) != 0) {
                 ring3_free_frame(frame);
-                if (err) r3_strcpy(err, "page map failed for user stack", err_cap);
+                if (err) (void)fisix_strlcpy(err, "page map failed for user stack", err_cap);
                 ring3_clear_user();
                 return -1;
             }
@@ -1147,14 +1128,14 @@ int ring3_load_elf(const uint8_t *data, uint32_t len,
             rnd[k] = (uint8_t)tsc;
         }
         if (r3_write_bytes(stack_rnd, rnd, sizeof(rnd)) != 0) {
-            if (err) r3_strcpy(err, "stack write failed", err_cap);
+            if (err) (void)fisix_strlcpy(err, "stack write failed", err_cap);
             ring3_clear_user();
             return -1;
         }
     }
     if (r3_write_bytes(stack_str, proc->prog_path,
-                       r3_strlen(proc->prog_path) + 1) != 0) {
-        if (err) r3_strcpy(err, "stack write failed", err_cap);
+                       fisix_strlen(proc->prog_path) + 1) != 0) {
+        if (err) (void)fisix_strlcpy(err, "stack write failed", err_cap);
         ring3_clear_user();
         return -1;
     }
@@ -1213,7 +1194,7 @@ int ring3_load_elf(const uint8_t *data, uint32_t len,
         uint64_t phys, argc = 0;
         uint8_t *p;
         if (ring3_translate(g_pml4_phys, sp_base, &phys, 0) != 0) {
-            if (err) r3_strcpy(err, "stack verify failed", err_cap);
+            if (err) (void)fisix_strlcpy(err, "stack verify failed", err_cap);
             ring3_clear_user();
             return -1;
         }
@@ -1223,7 +1204,7 @@ int ring3_load_elf(const uint8_t *data, uint32_t len,
             for (i = 0; i < 8; i++) argc |= (uint64_t)p[i] << (8 * i);
         }
         if (argc != 1) {
-            if (err) r3_strcpy(err, "stack verify failed (argc != 1)", err_cap);
+            if (err) (void)fisix_strlcpy(err, "stack verify failed (argc != 1)", err_cap);
             ring3_clear_user();
             return -1;
         }
@@ -1238,11 +1219,11 @@ int ring3_run_elf(const uint8_t *data, uint32_t len,
     int rc;
     if (err && err_cap) err[0] = 0;
     if (!g_hw_ready) {
-        if (err) r3_strcpy(err, "ring-3 not initialized", err_cap);
+        if (err) (void)fisix_strlcpy(err, "ring-3 not initialized", err_cap);
         return -1;
     }
-    r3_memset(&proc, 0, sizeof(proc));
-    r3_strcpy(proc.prog_path,
+    fisix_memset(&proc, 0, sizeof(proc));
+    (void)fisix_strlcpy(proc.prog_path,
               prog_path && prog_path[0] ? prog_path : "/usr/bin/static-hello",
               sizeof(proc.prog_path));
     r3_print("[FisixOS] RING3 SELFTEST: loading ELF...\n");
@@ -1276,7 +1257,7 @@ int ring3_run_elf(const uint8_t *data, uint32_t len,
     ring3_enter_user(proc.entry, proc.stack_top);
     g_ring3_active = 0;
     if (g_ring3_faulted) {
-        if (err) r3_strcpy(err, "user process faulted (see serial log)", err_cap);
+        if (err) (void)fisix_strlcpy(err, "user process faulted (see serial log)", err_cap);
         return -1;
     }
     rc = linux_syscall_exit_code();
@@ -1284,7 +1265,7 @@ int ring3_run_elf(const uint8_t *data, uint32_t len,
     r3_print_u64((uint64_t)rc);
     r3_print("\n");
     if (rc != 0 && err)
-        r3_strcpy(err, "user process exited with a non-zero code", err_cap);
+        (void)fisix_strlcpy(err, "user process exited with a non-zero code", err_cap);
     return rc;
 }
 
@@ -1363,6 +1344,10 @@ int ring3_selftest(void)
     uint32_t len = 0;
     char err[256];
     int rc;
+#ifdef FISIX_NO_LINUX_SUPPORT
+    r3_print("[FisixOS] RING3 SELFTEST: SKIP (Linux support disabled in this build)\n");
+    return -1;
+#endif
     if (!g_hw_ready) {
         r3_print("[FisixOS] RING3 SELFTEST: SKIP (ring-3 not initialized)\n");
         return -1;

@@ -9,3 +9,7 @@ pub mod pci;
 pub mod nvme;
 pub mod smbios;
 pub mod latitude5420;
+/// Driver pack: one file per CPU, auto-detect + installer bundle.
+/// See `drivers/mod.rs` — add a CPU by adding one file + one line.
+pub mod drivers;
+pub mod detect;

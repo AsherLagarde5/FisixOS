@@ -1,0 +1,64 @@
+## @file
+#
+# ffs.inf file to build rEFInd's FFS driver using the EDK2/UDK201#
+# development kit. Modelled on ext2.inf in this directory.
+#
+# Copyright (c) 2026 Asher Lagarde and contributors
+# Released under the terms of the GPLv2 (like FisixOS and the FSW core).
+##
+
+[Defines]
+  INF_VERSION                   = 0x00010005
+  BASE_NAME                     = ffs
+  FILE_GUID                     = f668494f-2b86-4a59-9581-313cad90bcf4
+  MODULE_TYPE                   = UEFI_DRIVER
+  EDK_RELEASE_VERSION		= 0x00020000
+  EFI_SPECIFICATION_VERSION	= 0x00010000
+  VERSION_STRING                = 1.0
+  ENTRY_POINT                   = fsw_efi_main
+  FSTYPE                        = ffs
+
+[Sources]
+  fsw_efi.c
+  fsw_ffs.c
+  fsw_core.c
+  fsw_lib.c
+  fsw_efi_lib.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+  MdeModulePkg/MdeModulePkg.dec
+  IntelFrameworkPkg/IntelFrameworkPkg.dec
+  IntelFrameworkModulePkg/IntelFrameworkModulePkg.dec
+
+[LibraryClasses]
+  UefiDriverEntryPoint
+  DxeServicesLib
+  DxeServicesTableLib
+  MemoryAllocationLib
+
+[LibraryClasses.AARCH64]
+  BaseStackCheckLib
+  CompilerIntrinsicsLib
+
+[Guids]
+
+[Ppis]
+
+[Protocols]
+
+[FeaturePcd]
+
+[Pcd]
+
+[BuildOptions.IA32]
+  XCODE:*_*_*_CC_FLAGS = -Os  -DEFI32 -D__MAKEWITH_TIANO -DFSTYPE=ffs
+  GCC:*_*_*_CC_FLAGS = -Os -DEFI32 -D__MAKEWITH_TIANO -DFSTYPE=ffs
+
+[BuildOptions.X64]
+  XCODE:*_*_*_CC_FLAGS = -Os  -DEFIX64 -D__MAKEWITH_TIANO -DFSTYPE=ffs
+  GCC:*_*_*_CC_FLAGS = -Os -DEFIX64 -D__MAKEWITH_TIANO -DFSTYPE=ffs
+
+[BuildOptions.AARCH64]
+  XCODE:*_*_*_CC_FLAGS = -Os  -DEFIAARCH64 -D__MAKEWITH_TIANO -DFSTYPE=ffs
+  GCC:*_*_*_CC_FLAGS = -Os -DEFIAARCH64 -D__MAKEWITH_TIANO -DFSTYPE=ffs

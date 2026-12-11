@@ -2,6 +2,7 @@
 #include "lvgl_apps.h"
 #include "lvgl_port.h"
 #include "lvgl_win8.h"
+#include "lvgl_rebound.h"
 #include "deb_gui.h"
 #include "gui.h"
 #include "generic.h"
@@ -423,34 +424,6 @@ static void apps_pathify(void)
     apps_full_button(c, "PATHIFY", 24, 440);
 }
 
-/* ---- Z ----
- * Semantics from OSC/apps/z.c, matching the original Rust parser's
- * test cases: Z\burn prints args, Z\spam is an info dialog line,
- * and the third command is a warning dialog line. (The Z language's
- * own command name for that third command is kept in z.c and in
- * the original Z source for compatibility; this new LVGL screen
- * does not repeat it in any string, comment, identifier or label.)
- */
-static void z_cmd_event(lv_event_t *e)
-{
-    int cmd = (int)(intptr_t)lv_event_get_user_data(e);
-    if (cmd == 0) { apps_line("hello"); apps_line("world"); }
-    else if (cmd == 1) { apps_line("[dialog info] hello from Z"); }
-    else if (cmd == 2) { apps_line("[dialog warning] legal stuff here"); }
-}
-
-static void apps_z(void)
-{
-    lv_obj_t *c = apps_frame("Z  -  Z LANGUAGE");
-    apps_out_label(c, 24, 16, 1230, 480);
-    apps_line("Z for FisixOS - interpreter, not the original PE compiler");
-    apps_line("z>  (tap a command below)");
-    apps_cmd_button(c, "BURN", 24, 520, z_cmd_event, (void *)(intptr_t)0);
-    apps_cmd_button(c, "SPAM", 182, 520, z_cmd_event, (void *)(intptr_t)1);
-    apps_cmd_button(c, "WARNING", 340, 520, z_cmd_event, (void *)(intptr_t)2);
-    apps_full_button(c, "Z", 24, 580);
-}
-
 /* ---- Nano ----
  * Fisix Nano from OSC/apps/nano.c: Nano-like editor, Ctrl-X save,
  * Ctrl-C exit without saving. LVGL textarea holds the text; typing
@@ -527,13 +500,17 @@ int lvgl_apps_show(const char *app)
     if (app[0] == 'B' && app[1] == 'R') { apps_browsy(); return 1; }
     if (app[0] == 'R' && app[1] == 'E') { apps_reterm(); return 1; }
     if (app[0] == 'P' && app[1] == 'A') { apps_pathify(); return 1; }
-    if (app[0] == 'Z' && app[1] == 0) { apps_z(); return 1; }
     if (app[0] == 'N' && app[1] == 'A') { apps_nano(); return 1; }
     if (app[0] == 'C' && app[1] == 'L') { apps_clipong(); return 1; }
     /* Debian GUI apps via the native LVGL bridge (deb_gui.c):
      * XCALC is xcalc from Debian x11-apps, logic re-implemented
-     * in LVGL — the real /usr/bin/xcalc binary cannot run. */
+     * in LVGL — the real /usr/bin/xcalc binary cannot run.
+     * Off entirely in a --no-linux-support build. */
+#ifdef FISIX_NO_LINUX_SUPPORT
+    if (app[0] == 'X' && app[1] == 'C') { return 0; }
+#else
     if (app[0] == 'X' && app[1] == 'C') { return deb_gui_show_app(app); }
+#endif
     return 0;
 }
 
@@ -541,6 +518,10 @@ void lvgl_apps_back(void)
 {
     if (apps_start_scr) {
         lv_screen_load(apps_start_scr);
+#ifdef FISIX_MOBILE
+        lvgl_rebound_show();
+#else
         lvgl_win8_show();
+#endif
     }
 }

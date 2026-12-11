@@ -1,0 +1,10 @@
+[package]
+name = "fisix-clipong"
+version = "0.1.0"
+edition = "2021"
+description = "CliPong for FisixOS, written in Rust from the original Rust CliPong"
+license = "GPL-2.0"
+
+[dependencies]
+fisix = { path = "../../fisix" }
+

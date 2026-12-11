@@ -4,7 +4,7 @@ This wraps the existing tools/make_fse.py + tools/fisix-gcc, and adds:
   fse-maker.py build <src.c> <out.fse>   (same as make_fse, with checks)
   fse-maker.py info <file.fse>          (parse 64-byte header, print entry/code_size/api)
   fse-maker.py new <name>               (write a hello .fse C template)
-Header: 64 bytes, magic "FSE1", version 1, entry_offset, code_size, api_version <= 2.
+Header: 64 bytes, magic "FSE1", version 1, entry_offset, code_size, api_version <= 3.
 A .fse is not a .com, not an ELF, not a PE - it is a flat FisixOS program
 loaded at 0x300000 and called as int fse_main(fisix_api_t *api).
 """
@@ -15,7 +15,7 @@ def info(path):
     if len(d)<64 or d[:4]!=b"FSE1": print("not a .fse file"); return 1
     ver, entry, code, api = struct.unpack("<IIII", d[4:20])
     print(f"magic=FSE1 version={ver} entry_offset={entry} code_size={code} api_version={api} file_size={len(d)}")
-    return 0 if api<=2 else 1
+    return 0 if api<=3 else 1
 def build(src, out):
     # .c -> fisix-gcc (which compiles and calls make_fse.py)
     # .elf -> make_fse.py directly

@@ -12,6 +12,13 @@ GBA_DIR ?= $(HOME)/workspace/fisixgba
 DC_DIR  ?= $(HOME)/workspace/fisixdreamcast
 MKDCDISC ?= $(HOME)/workspace/toolchain-dreamcast/mkdcdisc/builddir/mkdcdisc
 
+# === Safety gate for `make death` (Asher, 2026-12-07) ===
+# `make death` is a joke/prank target that loops forever creating
+# MWAHAHA_*.txt files. It is DISABLED by default so it can't run
+# by accident. To run it, edit this line in this Makefile and set
+# DEATH_ENABLED = 1, then run `make death` again.
+DEATH_ENABLED ?= 0
+
 .PHONY: all iso gba dc clean death help
 
 all: iso gba dc
@@ -59,6 +66,13 @@ clean:
 # target, not a build, clean, or shutdown step. Included here only
 # because Derek said to keep it, exactly as written in the original.
 death:
+	@if [ "$(DEATH_ENABLED)" != "1" ]; then \
+		echo "make death is DISABLED for safety."; \
+		echo "To enable it, edit this Makefile and set DEATH_ENABLED = 1,"; \
+		echo "then run 'make death' again."; \
+		echo "It loops forever creating MWAHAHA_*.txt files with EVILTEXT."; \
+		exit 1; \
+	fi
 	@echo "You have been terminatered."
 	@while true; do \
 		randstr=$$(tr -dc 'A-Za-z0-9' </dev/urandom | head -c 12); \
