@@ -93,6 +93,12 @@ static int ramdisk_write(void *ctx, uint64_t lba, uint32_t count, const uint8_t 
 int block_ramdisk_init(fisix_block_dev_t *dev, fisix_ramdisk_t *rd, uint8_t *buf, uint64_t sectors, uint32_t sector_size)
 {
     if (!dev || !rd || !buf || sectors==0 || sector_size==0) return -1;
+    /* block_read_bytes/write_bytes reject sector sizes over their
+     * 4096-byte bounce buffer, so a ramdisk built with a larger
+     * sector could never serve a byte-granular request. Reject it
+     * here, and reject a geometry whose byte size would wrap. */
+    if (sector_size > 4096) return -1;
+    if (sectors > ~(uint64_t)0 / sector_size) return -1;
     rd->buf = buf; rd->sectors = sectors; rd->sector_size = sector_size;
     dev->sectors = sectors; dev->sector_size = sector_size;
     dev->ctx = rd; dev->read = ramdisk_read; dev->write = ramdisk_write; dev->flush = 0;
