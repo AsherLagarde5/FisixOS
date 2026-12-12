@@ -30,7 +30,8 @@ static void out_int(char *buf, size_t size, size_t *pos, long long v,
     if (v < 0) {
         out_char(buf, size, pos, '-');
         if (width > 0) width--;
-        out_uint(buf, size, pos, (unsigned long long)(-v), 10, 0, width, zero_pad);
+        /* -(v+1)+1, not -v: negating LLONG_MIN is signed-overflow UB. */
+        out_uint(buf, size, pos, (unsigned long long)(-(v + 1)) + 1, 10, 0, width, zero_pad);
     } else {
         out_uint(buf, size, pos, (unsigned long long)v, 10, 0, width, zero_pad);
     }
