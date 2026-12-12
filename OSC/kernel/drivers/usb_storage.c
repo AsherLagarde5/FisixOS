@@ -30,6 +30,9 @@ int usb_storage_exec_scsi(usb_storage_t *dev, const uint8_t *cdb, uint8_t cdb_le
         if(!dev || !dev->device_present) return -1;
         if(!cdb || cdb_len==0 || cdb_len>16) return -1;
     }
+    /* A CBW promising data_len bytes with no buffer would skip the
+       data phase below and desync the BOT protocol. */
+    if(data_len>0 && !data) return -1;
     for(i=0;i<(int)sizeof(cbw);i++) ((uint8_t*)&cbw)[i]=0;
     dev->tag++;
     cbw.signature=0x43425355u; cbw.tag=dev->tag; cbw.data_length=data_len;
