@@ -128,7 +128,11 @@ static int gpt_header_ok(const uint8_t *h, uint64_t expect_lba, gpt_hdr_t *out)
     out->entries_lba = p_rd64(h+72); out->entry_count = p_rd32(h+80); out->entry_size = p_rd32(h+84);
     out->entries_crc = p_rd32(h+88);
     if (out->entry_count==0 || out->entry_count>PART_MAX_ENTRIES) return -1;
-    if (out->entry_size<128) return -1;
+    /* Upper bound too: entry_count*entry_size is computed in
+       32 bits for the sector count, so a crafted huge entry_size
+       wraps it small and the entries CRC then reads far past
+       the fixed entries buffer. Real GPT entry size is 128. */
+    if (out->entry_size<128 || out->entry_size>512) return -1;
     return 0;
 }
 
