@@ -218,15 +218,15 @@ unsigned long fisix_strtoul(const char *s, char **end, int base)
 {
     const char *p = s;
     unsigned long v = 0;
-    int overflow = 0;
+    int overflow = 0, neg = 0;
     if (!s) {
         if (end) *end = (char *)s;
         return 0;
     }
     while (fisix_is_space(*p)) p++;
-    if (*p == '+' || *p == '-') p++; /* sign is consumed; the
-        * value is unsigned, so a leading '-' wraps, as the
-        * standard requires for strtoul. */
+    if (*p == '+' || *p == '-') { neg = (*p == '-'); p++; }
+    /* The value is unsigned, so a leading '-' wraps (negated
+     * below), as the standard requires for strtoul. */
     if (base == 0) {
         if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X') &&
             fisix_digit_val(p[2]) >= 0 && fisix_digit_val(p[2]) < 16) {
@@ -256,7 +256,8 @@ unsigned long fisix_strtoul(const char *s, char **end, int base)
         p++;
     }
     if (end) *end = (char *)p;
-    return overflow ? (unsigned long)-1 : v;
+    if (overflow) return (unsigned long)-1;
+    return neg ? (unsigned long)(0UL - v) : v;
 }
 
 long fisix_strtol(const char *s, char **end, int base)
