@@ -39,6 +39,10 @@ void generic_speaker_beep(uint32_t freq_hz, uint32_t approx_ms){
     uint32_t div; uint8_t tmp;
     if(freq_hz==0) return;
     div=1193182u/freq_hz; if(div==0) div=1;
+    /* The PIT divisor is 16-bit: below ~19 Hz the true divisor
+       exceeds 65535 and the byte writes below would truncate it
+       to a much higher pitch. Clamp to the lowest real tone. */
+    if(div>65535u) div=65535u;
     outb(0x43,0xB6); outb(0x42,(uint8_t)div); outb(0x42,(uint8_t)(div>>8));
     tmp=inb(0x61); outb(0x61,tmp|0x03);
     delay_loop(approx_ms*2000u);
