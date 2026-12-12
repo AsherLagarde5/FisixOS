@@ -92,6 +92,9 @@ static int ntfs_k_try(uint64_t first_lba)
     r = ntfs_list("/", entries, 24, &count);
     ntfs_unmount();
     if (r != NTFS_OK) { g_ktext[0] = 0; return 0; }
+    /* Never trust the reported count past the array we handed in. */
+    if (count < 0) count = 0;
+    if (count > 24) count = 24;
     for (i = 0; i < count; i++) {
         k_append(entries[i].name);
         if (entries[i].is_dir) k_append(" <dir>");
