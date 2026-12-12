@@ -38,7 +38,10 @@ static int eosfs_read_disk_entries(const CHAR16 *path, eosfs_entry_t *entries, i
     while (index < max_entries) {
         buffer_size = sizeof(buffer);
         status = root->Read(root, &buffer_size, buffer);
-        if (EFI_ERROR(status) || buffer_size == 0) {
+        /* A short result cannot hold even the fixed EFI_FILE_INFO
+           header; reading FileName from it would copy stale stack
+           bytes as a filename. */
+        if (EFI_ERROR(status) || buffer_size < sizeof(EFI_FILE_INFO)) {
             break;
         }
 
