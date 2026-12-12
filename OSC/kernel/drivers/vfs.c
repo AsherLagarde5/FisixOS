@@ -20,6 +20,10 @@ size_t vfs_volume_len(void) { return g_len; }
 
 int vfs_read(const char *path, uint8_t *buf, size_t cap, uint32_t *out_len)
 {
+    /* Zero the out-param first: on the early failure return below
+       the caller must see 0 bytes, not whatever stale value it
+       happened to pass in. */
+    if (out_len) *out_len = 0;
     if (!g_img || !path || !buf) return -1;
     return fat_read_file(g_img, g_len, path, buf, cap, out_len);
 }
