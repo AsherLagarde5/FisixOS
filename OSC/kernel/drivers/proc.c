@@ -48,7 +48,9 @@ static int p_dir_list(const char *path, char *buf, unsigned int sz)
     if (!vfs_mounted() || !buf || sz==0) return 0;
     buf[0]=0;
     if (vfs_list(path, buf, sz)!=0) return 0;
-    for (i=0; buf[i]; i++) if (buf[i]=='\n') count++;
+    /* Bound the scan by sz: never trust the listing to be
+       NUL-terminated inside the caller's buffer. */
+    for (i=0; i<sz && buf[i]; i++) if (buf[i]=='\n') count++;
     return count;
 }
 static int p_file_delete(const char *path) { if (!vfs_mounted()) return -1; return vfs_delete(path)==0 ? 0 : -1; }
