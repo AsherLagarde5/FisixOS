@@ -282,7 +282,9 @@ static int axml_parse(const uint8_t *d, uint32_t len, apk_info_t *out)
                 out->version_code = -1;
                 if (vc[0]) {
                     p = vc; if (*p == '-') { neg = 1; p++; }
-                    while (*p >= '0' && *p <= '9') { v = v * 10 + (*p - '0'); p++; }
+                    /* Saturate: a long digit run from a crafted
+                       manifest must not overflow int and wrap. */
+                    while (*p >= '0' && *p <= '9') { if (v < 100000000) v = v * 10 + (*p - '0'); p++; }
                     out->version_code = neg ? -v : v;
                 }
             } else if (a_strcmp(ename, "uses-sdk") == 0) {
@@ -291,12 +293,12 @@ static int axml_parse(const uint8_t *d, uint32_t len, apk_info_t *out)
                 out->min_sdk = -1; out->target_sdk = -1;
                 if (ms[0]) {
                     p = ms; v = 0;
-                    while (*p >= '0' && *p <= '9') { v = v * 10 + (*p - '0'); p++; }
+                    while (*p >= '0' && *p <= '9') { if (v < 100000000) v = v * 10 + (*p - '0'); p++; }
                     out->min_sdk = v;
                 }
                 if (ts[0]) {
                     p = ts; v = 0;
-                    while (*p >= '0' && *p <= '9') { v = v * 10 + (*p - '0'); p++; }
+                    while (*p >= '0' && *p <= '9') { if (v < 100000000) v = v * 10 + (*p - '0'); p++; }
                     out->target_sdk = v;
                 }
             } else if (a_strcmp(ename, "uses-permission") == 0) {
