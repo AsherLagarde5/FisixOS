@@ -285,6 +285,11 @@ static int nvme_blk_read(void *ctx, uint64_t lba, uint32_t count, uint8_t *buf)
     uint32_t ss = g_info.lba_data_size ? g_info.lba_data_size : 512;
     (void)ctx;
     if (!g_ready) return -1;
+    /* NULL buf with count>0 would hand nvme_read_lba a small
+       non-NULL pointer (buf + i*ss) and DMA into low memory;
+       an out-of-range lba+count would wrap past the namespace. */
+    if (count && !buf) return -1;
+    if (lba > g_info.ns_size_lba || (uint64_t)count > g_info.ns_size_lba - lba) return -1;
     for (i=0;i<count;i++) if (!nvme_read_lba(lba+i, buf + (size_t)i*ss)) return -1;
     return 0;
 }
@@ -294,6 +299,8 @@ static int nvme_blk_write(void *ctx, uint64_t lba, uint32_t count, const uint8_t
     uint32_t ss = g_info.lba_data_size ? g_info.lba_data_size : 512;
     (void)ctx;
     if (!g_ready) return -1;
+    if (count && !buf) return -1;
+    if (lba > g_info.ns_size_lba || (uint64_t)count > g_info.ns_size_lba - lba) return -1;
     for (i=0;i<count;i++) if (!nvme_write_lba(lba+i, buf + (size_t)i*ss)) return -1;
     return 0;
 }
