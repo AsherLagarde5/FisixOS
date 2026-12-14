@@ -30,7 +30,15 @@ static const char *struct_string(const uint8_t *s, uint32_t len, uint8_t index)
             p++;
             continue;
         }
-        if (cur == index) return (const char *)p;
+        if (cur == index) {
+            /* Only hand back a string that is NUL-terminated inside
+               the table: copy_str() stops at the NUL, so a string
+               running unterminated to the end of the table would be
+               read past the end. */
+            const uint8_t *q = p;
+            while (q < s + len && *q) q++;
+            return (q < s + len) ? (const char *)p : 0;
+        }
         while (p < s + len && *p) p++;
     }
     return 0;
