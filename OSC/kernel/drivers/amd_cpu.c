@@ -45,6 +45,7 @@ int amd_cpu_detect(amd_cpu_info_t *out)
     info.present = 0; info.family = 0; info.model = 0; info.stepping = 0;
     info.svm_present = 0; info.tsc_present = 0; info.sse_present = 0;
     info.sse2_present = 0; info.avx_present = 0; info.avx2_present = 0;
+    info.zseries = AMD_Z_NONE;
 
     amd_cpuid(0, &max_leaf, &ebx, &ecx, &edx);
     /* Vendor string is EBX, EDX, ECX = "AuthenticAMD". */
@@ -91,6 +92,8 @@ int amd_cpu_detect(amd_cpu_info_t *out)
             }
         }
     }
+    info.zseries = amd_zseries_classify(info.brand, info.family,
+                                        info.model);
     *out = info;
     return 1;
 }

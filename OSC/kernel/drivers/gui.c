@@ -23,6 +23,7 @@
 #include "lvgl_port.h"
 #include "lvgl_win8.h"
 #include "lvgl_rebound.h"
+#include "lvgl_gaming.h"
 static void gui_run_fse(const char *name);
 
 static uint32_t *gui_fb = 0;
@@ -1510,6 +1511,19 @@ static int gui_apk_is(const char *s)
 static void gui_term_exec(void)
 {
     if (!gui_strlen(gui_input)) return;
+    /* `gaming` command: manual Gaming-mode entry on any
+       hardware (Z-series handhelds auto-enter at boot).
+       Closes the terminal window and resumes LVGL with the
+       Gaming overlay up; B / Desktop tile exits. */
+    if ((gui_input[0]=='G' || gui_input[0]=='g') &&
+        (gui_input[1]=='A' || gui_input[1]=='a') &&
+        (gui_input[2]=='M' || gui_input[2]=='m')) {
+        gui_win_visible = 0;
+        gui_draw_close_window();
+        if (lvgl_port_is_suspended()) lvgl_port_resume();
+        lvgl_gaming_enter_manual();
+        return;
+    }
     if (gui_playemu_is(gui_input)) { gui_playemu_cmd(); return; }
     if (gui_apk_is(gui_input)) { gui_apk_cmd(); return; }
     if (gui_deb_is(gui_input)) { gui_deb_cmd(); return; }
@@ -1523,7 +1537,7 @@ static void gui_term_exec(void)
         else gui_term_push("UNKNOWN - TRY HELP");
         return;
     }
-    if (gui_input[0]=='H' || gui_input[0]=='h') { gui_term_push("HELP ECHO VER APPS DEB"); }
+    if (gui_input[0]=='H' || gui_input[0]=='h') { gui_term_push("HELP ECHO VER APPS DEB GAMING"); }
     else if (gui_input[0]=='V' || gui_input[0]=='v') { gui_term_push("FISIXOS GUI V2"); }
     else if (gui_input[0]=='A' || gui_input[0]=='a') { gui_term_push("55 APPS IN ALL APPS"); }
     else if (gui_input[0]=='E' && gui_input[1]=='C') { gui_term_push(gui_input+5); }

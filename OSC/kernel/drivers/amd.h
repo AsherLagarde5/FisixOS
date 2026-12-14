@@ -19,6 +19,7 @@ typedef struct {
     amd_chipset_info_t chipset;
     int amd_present;
     int intel_fallback; /* 1 when no AMD CPU/GPU/chipset was found */
+    int handheld;       /* 1 when a Z-series handheld chip was found */
 } amd_system_t;
 
 int amd_init(amd_system_t *out);

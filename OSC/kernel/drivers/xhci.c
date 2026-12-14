@@ -1,4 +1,5 @@
 #include "xhci.h"
+#include "hid_gamepad.h"
 
 static uint64_t g_bar;
 static uint64_t g_op; /* operational register base */
@@ -391,6 +392,7 @@ static uint16_t g_int_tail = 0;
 static uint8_t g_int_cycle = 1;
 static int g_int_pending = 0;
 static xhci_hid_t g_hid;
+static hid_gamepad_layout_t g_gamepad_layout;
 
 /* Direct Logitech trackball support. The T-BC21 TrackMan Marble
    (P/N 810-000767, M/N T-BC21, 40 mm ball, 4 buttons, no wheel,
@@ -418,6 +420,7 @@ int xhci_hid_init(xhci_hid_t *out)
     uint16_t mps = 0; uint8_t dci = 0; int found_ep = 0;
     uint32_t lmax_x = 0, lmax_y = 0, size_x = 0, size_y = 0; /* 0 = not seen in descriptor; do NOT default to 32767 here or every mouse looks absolute */
     int kind = XHCI_HID_TABLET, is_digitizer = 0, is_mouse_usage = 0;
+    int is_gamepad_dev = 0;
     uint32_t i;
     if (!g_bar) return 0;
     if (!g_enum_slot) {
@@ -459,6 +462,15 @@ int xhci_hid_init(xhci_hid_t *out)
     if (report_len && report_len <= sizeof(rep)) {
         if (xhci_control(slot, 0x81, 6, 0x2200, ifnum, report_len, rep, 1) >= (int)report_len) {
             uint32_t upage = 0, lmax = 0, rsize = 0;
+            /* Gamepad layout from the same descriptor; only
+               adopted below if this device classifies as a
+               gamepad, so a mouse descriptor cannot leave a
+               stale layout behind. */
+            hid_gamepad_layout_t pad_layout;
+            int pad_found = hid_gamepad_parse(rep, report_len,
+                                              &pad_layout);
+            if (pad_found) { g_gamepad_layout = pad_layout;
+                             is_gamepad_dev = 1; }
             uint32_t pend_page[8]; uint32_t pend_val[8]; uint32_t npend = 0;
             for (i = 0; i < report_len;) {
                 uint8_t b = rep[i]; uint32_t sz = b & 3; uint32_t tp = (b >> 2) & 3; uint32_t tg = (b >> 4) & 15;
@@ -486,6 +498,7 @@ int xhci_hid_init(xhci_hid_t *out)
     }
     if (ifproto == 2) kind = XHCI_HID_MOUSE;
     else if (ifproto == 1) kind = XHCI_HID_KEYBOARD;
+    else if (is_gamepad_dev) kind = XHCI_HID_GAMEPAD;
     else if (is_digitizer) kind = XHCI_HID_TOUCH;
     else if (is_mouse_usage) kind = XHCI_HID_MOUSE;
     else kind = XHCI_HID_TABLET;
@@ -548,7 +561,8 @@ int xhci_hid_init(xhci_hid_t *out)
    This does NOT fix the laptop I2C touchpad - that needs a
    separate I2C bus + ACPI HID driver, which is not in this
    build. A USB mouse is the mouse path that works today. */
-int xhci_hid_scan_mouse(xhci_hid_t *out)
+static int xhci_hid_scan_for(xhci_hid_t *out, int kind_a, int kind_b,
+                             const char *what)
 {
     uint32_t ports, i, orig_port;
     if (!g_bar || !g_op) return 0;
@@ -564,14 +578,17 @@ int xhci_hid_scan_mouse(xhci_hid_t *out)
         g_enum_slot = 0;
         if (!xhci_enumerate_port(i, 0, 0)) continue;
         if (!xhci_hid_init(&hid)) continue;
-        if (hid.kind == XHCI_HID_MOUSE || hid.kind == XHCI_HID_TRACKBALL) {
-            x_serial("[xhci] mouse scan: mouse on port "); x_u32(i); x_serial("\n");
+        if (hid.kind == kind_a || hid.kind == kind_b) {
+            x_serial("[xhci] scan: ");
+            x_serial(what);
+            x_serial(" on port ");
+            x_u32(i); x_serial("\n");
             if (out) *out = hid;
             return 1;
         }
-        /* Not a mouse: keep scanning, do not stop at keyboard/tablet. */
+        /* Not the wanted kind: keep scanning other ports. */
     }
-    /* No mouse: restore the original HID device, if there was one. */
+    /* Not found: restore the original HID device, if any. */
     if (orig_port) {
         xhci_hid_t hid;
         g_enum_slot = 0;
@@ -580,6 +597,16 @@ int xhci_hid_scan_mouse(xhci_hid_t *out)
         }
     }
     return 0;
+}
+int xhci_hid_scan_mouse(xhci_hid_t *out)
+{
+    return xhci_hid_scan_for(out, XHCI_HID_MOUSE,
+                             XHCI_HID_TRACKBALL, "mouse");
+}
+int xhci_hid_scan_gamepad(xhci_hid_t *out)
+{
+    return xhci_hid_scan_for(out, XHCI_HID_GAMEPAD,
+                             XHCI_HID_GAMEPAD, "gamepad");
 }
 
 static void int_queue(void)
@@ -617,6 +644,8 @@ int xhci_hid_poll(xhci_hid_report_t *rep)
             if (actual > sizeof(rep->data)) actual = sizeof(rep->data);
             rep->kind = g_hid.kind; rep->len = (uint8_t)actual;
             rep->dx = 0; rep->dy = 0; rep->buttons = 0; rep->abs_x = 0; rep->abs_y = 0; rep->down = 0; rep->wheel = 0;
+            rep->hat = -1; rep->gamepad_buttons = 0;
+            rep->stick_x = 0; rep->stick_y = 0;
             rep->logical_max_x = g_hid.logical_max_x; rep->logical_max_y = g_hid.logical_max_y;
             for (i = 0; i < actual; i++) rep->data[i] = g_int_buf[i];
             /* A tablet/touch report shorter than 5 bytes has no X/Y in
@@ -629,6 +658,22 @@ int xhci_hid_poll(xhci_hid_report_t *rep)
                 rep->buttons = g_int_buf[0]; rep->dx = (int8_t)g_int_buf[1]; rep->dy = (int8_t)g_int_buf[2];
                 rep->down = (g_int_buf[0] & 1) != 0;
                 rep->wheel = actual >= 4 ? (int8_t)g_int_buf[3] : 0;
+            } else if (g_hid.kind == XHCI_HID_GAMEPAD) {
+                hid_gamepad_state_t pad;
+                if (hid_gamepad_decode(&g_gamepad_layout, g_int_buf,
+                                       actual, &pad)) {
+                    rep->hat = pad.hat;
+                    rep->gamepad_buttons = pad.buttons;
+                    rep->buttons = (int)(pad.buttons & 0xFFu);
+                    if (pad.has_x)
+                        rep->stick_x = hid_gamepad_axis_percent(
+                            pad.x, g_gamepad_layout.x_logical_min,
+                            g_gamepad_layout.x_logical_max);
+                    if (pad.has_y)
+                        rep->stick_y = hid_gamepad_axis_percent(
+                            pad.y, g_gamepad_layout.y_logical_min,
+                            g_gamepad_layout.y_logical_max);
+                }
             } else if ((g_hid.kind == XHCI_HID_TABLET || g_hid.kind == XHCI_HID_TOUCH) && actual >= 5) {
                 uint32_t x = (uint32_t)g_int_buf[1] | ((uint32_t)g_int_buf[2] << 8);
                 uint32_t y = (uint32_t)g_int_buf[3] | ((uint32_t)g_int_buf[4] << 8);

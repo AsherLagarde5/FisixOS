@@ -31,6 +31,9 @@
 #include "drivers/lvgl_rebound.h"
 #include "drivers/generic_boot.h"
 #include "drivers/i2c_hid.h"
+#include "drivers/amd.h"
+#include "drivers/lvgl_gaming.h"
+#include "drivers/gaming_mode.h"
 
 /* Serial debug output on COM1 (0x3F8), for early kernel bring-up. */
 static void debug_outb(uint16_t port, uint8_t value) {
@@ -118,6 +121,7 @@ static void debug_init_serial(void) {
 /* --- MWAHAHAHA IM A DINOSAUR --- */
 
 static int g_hid_ready = 0;
+static amd_zseries_chip_t g_zchip = AMD_Z_NONE;
 static int g_i2c_ready = 0;
 /* On-screen stage debug, 2026-10-30: serial debug is invisible on
  * a laptop with no serial capture, so a hang between "gui" and
@@ -374,6 +378,85 @@ void kernel_startup(const kernel_boot_info_t *boot_info)
         debug_print("[FisixOS] driver: not Tiger Lake (family/model above); Tiger Lake check is family 6, model 140\n");
     }
     {
+        /* AMD / Ryzen Z-series handheld detection (2026-12-14).
+           FisixOS's first Z-series build; host/QEMU-tested only,
+           not bare-metal verified. Detection only: display via
+           GOP, storage via generic NVMe, input via USB HID
+           touch/gamepad + I2C HID, no Intel-only assumption is
+           required on this path (e1000 is vendor-gated, the
+           Latitude check is detection-only, PS/2 probe is
+           skipped on Z handhelds below). */
+        amd_cpu_info_t acpu;
+        amd_gpu_info_t agpu;
+        if (amd_cpu_detect(&acpu)) {
+            const amd_zseries_profile_t *prof;
+            g_zchip = acpu.zseries;
+            prof = amd_zseries_profile(g_zchip);
+            debug_print("[FisixOS] amd: brand = ");
+            debug_print(acpu.brand);
+            debug_print(", family = ");
+            debug_print_u32(acpu.family);
+            debug_print(", model = ");
+            debug_print_u32(acpu.model);
+            debug_print(", generation = ");
+            debug_print(amd_generation_name(acpu.family, acpu.model));
+            debug_print("\n");
+            if (g_zchip != AMD_Z_NONE) {
+                debug_print("[FisixOS] amd: Z-SERIES HANDHELD ");
+                debug_print(prof->name);
+                debug_print(", ");
+                debug_print(prof->zen);
+                debug_print(", cores = ");
+                debug_print_u32(prof->cores);
+                debug_print(", ");
+                debug_print(prof->rdna);
+                debug_print(" ");
+                debug_print_u32(prof->gpu_cus);
+                debug_print(" CU, TDP class ");
+                debug_print_u32(prof->tdp_min_w);
+                debug_print("-");
+                debug_print_u32(prof->tdp_max_w);
+                debug_print("W (label only, TDP not programmed)\n");
+                debug_print("[FisixOS] amd: handheld profile: GOP native 1920x1080/1920x1200 preferred, touch + USB gamepad primary, no PS/2 dependency, NVMe storage, ACPI poweroff path checked\n");
+                if (boot_info->framebuffer_base) {
+                    debug_print("[FisixOS] amd: GOP mode ");
+                    debug_print_u32(boot_info->framebuffer_width);
+                    debug_print("x");
+                    debug_print_u32(boot_info->framebuffer_height);
+                    debug_print(" handheld score = ");
+                    debug_print_u32((uint32_t)amd_zseries_gop_mode_score(
+                        boot_info->framebuffer_width,
+                        boot_info->framebuffer_height));
+                    debug_print(" (firmware-selected mode kept)\n");
+                }
+                debug_print("[FisixOS] amd: GAMING MODE auto-enter at GUI start\n");
+            } else {
+                debug_print("[FisixOS] amd: not a Z-series handheld chip\n");
+            }
+        } else {
+            debug_print("[FisixOS] amd: no AuthenticAMD CPU\n");
+        }
+        if (amd_gpu_detect(&agpu)) {
+            debug_print("[FisixOS] amd: GPU device ");
+            debug_print_hex16(agpu.device_id);
+            debug_print(" = ");
+            debug_print(agpu.igpu_name);
+            if (agpu.rdna[0]) {
+                debug_print(" (");
+                debug_print(agpu.rdna);
+                debug_print(")");
+            }
+            debug_print(", zseries_class = ");
+            debug_print_u32((uint32_t)agpu.zseries_class);
+            debug_print(", display = GOP framebuffer, accelerated = 0\n");
+        } else {
+            debug_print("[FisixOS] amd: no AMD display device found\n");
+        }
+        debug_print("[FisixOS] amd: ACPI available = ");
+        debug_print_u32((uint32_t)acpi_is_available());
+        debug_print(" (battery via ACPI not claimed; S5 poweroff path in acpi.c)\n");
+    }
+    {
         pci_device_t gpu;
         if (pci_find_device_class(PCI_CLASS_DISPLAY, &gpu)) {
             debug_print("[FisixOS] driver: PCI display found, bus = ");
@@ -463,7 +546,12 @@ void kernel_startup(const kernel_boot_info_t *boot_info)
         }
     }
     fb_stage("PS2 KEYBOARD");
-    if (ps2kbd_init()) debug_print("[FisixOS] boot: PS/2 keyboard controller OK\n");
+    if (g_zchip != AMD_Z_NONE) {
+        /* Handhelds have no PS/2 keyboard; do not probe a
+           controller that is not there. Touch + USB gamepad
+           are the primary input on this profile. */
+        debug_print("[FisixOS] boot: PS/2 probe skipped (Z-series handheld, touch/gamepad primary)\n");
+    } else if (ps2kbd_init()) debug_print("[FisixOS] boot: PS/2 keyboard controller OK\n");
     else debug_print("[FisixOS] boot: PS/2 keyboard controller NOT present / test failed (timeout, not a hang)\n");
     {
         nvme_info_t nv;
@@ -534,12 +622,34 @@ void kernel_startup(const kernel_boot_info_t *boot_info)
                             debug_print_u32(hid.max_packet);
                             debug_print("\n");
                             if (hid.kind == XHCI_HID_TRACKBALL) debug_print("[FisixOS] boot: xHCI HID TRACKBALL (Logitech trackball, direct support)\n");
+                            if (hid.kind == XHCI_HID_GAMEPAD) debug_print("[FisixOS] boot: xHCI HID GAMEPAD (handheld controller, D-pad/stick/A/B wired to Gaming mode)\n");
                             g_hid_ready = 1;
                             /* Mouse scan: if the first HID is not a mouse
                              * (keyboard/tablet, or the boot drive took
                              * port 1), a USB mouse on another port was
                              * previously never tried. Scan for it now. */
-                            if (hid.kind != XHCI_HID_MOUSE && hid.kind != XHCI_HID_TRACKBALL) {
+                            if (hid.kind == XHCI_HID_GAMEPAD) {
+                                /* Keep the gamepad: on a handheld
+                                   it is the primary input, a mouse
+                                   scan must not replace it. */
+                                debug_print("[FisixOS] boot: keeping USB gamepad as primary HID\n");
+                            } else if (g_zchip != AMD_Z_NONE &&
+                                       hid.kind != XHCI_HID_TOUCH) {
+                                /* Handheld: built-in controller may
+                                   enumerate after the touch panel.
+                                   Look for the gamepad first. */
+                                xhci_hid_t phid;
+                                if (xhci_hid_scan_gamepad(&phid)) {
+                                    debug_print("[FisixOS] boot: xHCI gamepad scan found controller, vendor ");
+                                    debug_print_hex16(phid.vendor_id);
+                                    debug_print(", product ");
+                                    debug_print_hex16(phid.product_id);
+                                    debug_print("\n");
+                                    g_hid_ready = 1;
+                                } else {
+                                    debug_print("[FisixOS] boot: xHCI gamepad scan: no USB gamepad on other ports, keeping first HID (touch still works)\n");
+                                }
+                            } else if (hid.kind != XHCI_HID_MOUSE && hid.kind != XHCI_HID_TRACKBALL) {
                                 xhci_hid_t mhid;
                                 if (xhci_hid_scan_mouse(&mhid)) {
                                     debug_print("[FisixOS] boot: xHCI mouse scan found mouse, vendor ");
@@ -700,6 +810,10 @@ void kernel_startup(const kernel_boot_info_t *boot_info)
             lvgl_win8_init();
             lvgl_win8_show();
             debug_print("[FisixOS] GUI_START LVGL GNOME-style shell drawn\n");
+            if (gaming_should_auto_enter(g_zchip)) {
+                lvgl_gaming_show(g_zchip);
+                debug_print("[FisixOS] GUI_START GAMING MODE (Z-series auto-enter)\n");
+            }
 #endif
             while (1) {
                 gui_poll_input();
@@ -710,7 +824,12 @@ void kernel_startup(const kernel_boot_info_t *boot_info)
                     xhci_hid_report_t rep;
                     int r = xhci_hid_poll(&rep);
                     if (r > 0) {
-                        if (rep.kind == XHCI_HID_TRACKBALL) {
+                        if (rep.kind == XHCI_HID_GAMEPAD) {
+                            lvgl_gaming_gamepad(rep.gamepad_buttons,
+                                                rep.hat,
+                                                rep.stick_x,
+                                                rep.stick_y);
+                        } else if (rep.kind == XHCI_HID_TRACKBALL) {
                             gui_trackball_move(rep.dx, rep.dy, rep.buttons);
                         } else if (rep.kind == XHCI_HID_MOUSE) {
                             gui_usb_move(rep.dx, rep.dy, rep.buttons);

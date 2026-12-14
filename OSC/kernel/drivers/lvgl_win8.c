@@ -45,6 +45,7 @@
 #include "icons_generated.h"
 #include "generic.h"
 #include "gui.h"
+#include "lvgl_gaming.h"
 
 #include "lvgl.h"
 
@@ -153,6 +154,14 @@ static void gnome_app_event(lv_event_t *e)
 {
     const char *name = (const char *)lv_event_get_user_data(e);
     if (!name) return;
+    /* Gaming tile: manual Gaming-mode entry, available on
+       any hardware so it can be tested in QEMU. Z-series
+       handhelds enter automatically at boot instead. */
+    if (name[0] == 'G' && name[1] == 'A' && name[2] == 'M' &&
+        name[3] == 'I') {
+        lvgl_gaming_enter_manual();
+        return;
+    }
     gnome_toast_show(name);
     /* LVGL app screen first (Browsy/ReTerm/Pathify/Z/Nano/Clipong):
      * it owns the screen and returns 1. Otherwise hand the app to
@@ -255,6 +264,7 @@ void lvgl_win8_init(void)
         { "Nano",     "NANO",       0x5C2D91 },
         { "Calc",     "CALCULATOR", 0xD83B01 },
         { "Games",    "GAMES",      0x008272 },
+        { "Gaming",   "GAMING",     0x5C2D91 },
         { "Pong",     "PONG",       0x038387 },
         { "Mines",    "MINESWEEPER",0xCA5010 },
         { "Snake",    "SNAKE",      0x107C10 },

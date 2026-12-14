@@ -24,11 +24,19 @@ pub struct Specs {
     pub family: u32,
     pub model: u32,
     pub devices: Vec<(u8, u8, u8)>,
+    /// CPUID brand string, e.g. "AMD Ryzen Z1 Extreme".
+    /// Empty when unknown; brand-matched drivers (AMD
+    /// Z-series) then simply do not match.
+    pub brand: &'static str,
 }
 
 impl Specs {
     pub fn new(vendor_intel: bool, family: u32, model: u32) -> Self {
-        Specs { vendor_intel, family, model, devices: Vec::new() }
+        Specs { vendor_intel, family, model, devices: Vec::new(), brand: "" }
+    }
+    pub fn with_brand(mut self, brand: &'static str) -> Self {
+        self.brand = brand;
+        self
     }
     pub fn with_devices(mut self, devices: &[(u8, u8, u8)]) -> Self {
         self.devices = devices.to_vec();
@@ -62,6 +70,7 @@ pub trait CpuDriver: Sync {
     fn applies(&self, specs: &Specs) -> Vec<&'static str>;
 }
 
+pub mod amd_zseries;
 pub mod generic;
 pub mod tiger_lake;
 
@@ -71,6 +80,10 @@ pub mod tiger_lake;
 /// to update.
 pub static ALL_DRIVERS: &[&dyn CpuDriver] = &[
     &tiger_lake::TigerLake,
+    &amd_zseries::Z1,
+    &amd_zseries::Z1_EXTREME,
+    &amd_zseries::Z2,
+    &amd_zseries::Z2_EXTREME,
     &generic::GenericX86,
 ];
 

@@ -9,6 +9,7 @@ int amd_init(amd_system_t *out)
     out->amd_present = out->cpu.present || out->gpu.present ||
                        out->chipset.present;
     out->intel_fallback = !out->amd_present;
+    out->handheld = amd_zseries_is_handheld(out->cpu.zseries);
     return out->amd_present;
 }
 

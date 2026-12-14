@@ -34,6 +34,7 @@ int xhci_enumerate_first(uint8_t *slot_out, uint32_t *portsc_out);
 #define XHCI_HID_TABLET 3
 #define XHCI_HID_TOUCH 4
 #define XHCI_HID_TRACKBALL 5
+#define XHCI_HID_GAMEPAD 6
 typedef struct {
     uint8_t slot;
     uint16_t vendor_id;
@@ -59,12 +60,23 @@ typedef struct {
     int abs_x;
     int abs_y;
     int down;
+    /* Gamepad decode (kind == XHCI_HID_GAMEPAD): hat 0..7
+       clockwise from up or -1 centred, buttons bit n =
+       button n+1, stick percent -100..100. Field offsets
+       come from the report descriptor (hid_gamepad.c). */
+    int hat;
+    uint32_t gamepad_buttons;
+    int stick_x;
+    int stick_y;
     uint32_t logical_max_x;
     uint32_t logical_max_y;
 } xhci_hid_report_t;
 int xhci_hid_init(xhci_hid_t *out);
 int xhci_hid_poll(xhci_hid_report_t *rep);
 int xhci_hid_scan_mouse(xhci_hid_t *out);
+/* Same scan, looking for a USB HID gamepad (handheld
+   built-in controllers are USB HID gamepads). */
+int xhci_hid_scan_gamepad(xhci_hid_t *out);
 int xhci_enumerate_port(uint32_t port_in, uint8_t *slot_out, uint32_t *portsc_out);
 /* xHCI bulk stage (for usb_storage.c): enumerate the first device,
    parse its config for a Mass Storage interface (class 08, subclass
