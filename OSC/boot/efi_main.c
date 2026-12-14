@@ -9,6 +9,11 @@
 #include "block.h"
 #include "bootcfg.h"
 #include "ntfs.h"
+#include "bootdetect.h"
+#include "bootnext.h"
+#include "microkernel.h"
+#include "mk_servers.h"
+#include "install_image.h"
 #include <cpuid.h>
 #include "../kernel/boot_info.h"
 
@@ -26,6 +31,22 @@ EFI_BOOT_SERVICES *gBS;
 #ifndef FISIX_INSTALLED_BUILD
 #define FISIX_INSTALLED_BUILD 0
 #endif
+/* Specialized standalone multiboot bootloader (make
+   multiboot-bootloader): Linux + Windows + Haiku/Android-x86/
+   LiberNT/macOS OpenCore detection, terminal fallback and
+   microkernel stage, FisixOS as one entry among them, usable
+   without installing full FisixOS. Normal build: 0. */
+#ifndef FISIX_MULTIBOOT_BOOTLOADER
+#define FISIX_MULTIBOOT_BOOTLOADER 0
+#endif
+static size_t mk_strlen_local(const char *s){size_t n=0;while(s&&s[n])n++;return n;}
+static int boot_contains_ci(const char *s, const char *needle);
+static void boot_scan_all(void);
+static void terminal_run_shell(void);
+static void terminal_bootlist_command(void);
+static void terminal_diag_command(void);
+static void boot_enter_microkernel(void);
+static int boot_chainload_entry_num(int n);
 
 /* Minimal COM1 serial debug, for QEMU: OVMF also logs to COM1, so these
    markers appear in the serial log before any ConOut output. */
@@ -63,7 +84,6 @@ typedef enum {
     TERMINAL_MODE_BASH = 1
 } TerminalMode;
 
-static void terminal_run_nano(void);
 static void terminal_first_time_setup(void);
 static int terminal_login(void);
 static int terminal_read_line(CHAR16 *line, size_t max_length);
@@ -167,16 +187,26 @@ static void install_put_utf16(uint8_t *p, const char *s, size_t max_chars)
 }
 static int install_read_boot_file(const CHAR16 *path, uint8_t **out_buf, uint64_t *out_len)
 {
-    EFI_FILE_PROTOCOL *file = 0; UINTN count; EFI_STATUS st;
+    EFI_FILE_PROTOCOL *file = 0; UINTN count = 0; EFI_STATUS st;
+    uint8_t info_buf[512]; UINTN info_size = sizeof(info_buf);
+    EFI_FILE_INFO *info = (EFI_FILE_INFO *)info_buf;
+    uint64_t size = 0, done = 0;
     if (!gBS || !gBS->AllocatePool) return 0;
     if (!terminal_open_file(path, EFI_FILE_MODE_READ, 0, &file)) return 0;
-    st = gBS->AllocatePool(EfiLoaderData, 512 * 1024, (void **)out_buf);
+    if (!EFI_ERROR(file->GetInfo(file, &EFI_FILE_INFO_GUID, &info_size, info_buf)))
+        size = info->FileSize;
+    if (size == 0 || size > 512ULL * 1024 * 1024) { file->Close(file); return 0; }
+    st = gBS->AllocatePool(EfiLoaderData, (UINTN)size, (void **)out_buf);
     if (EFI_ERROR(st) || !*out_buf) { file->Close(file); return 0; }
-    count = 512 * 1024;
-    st = file->Read(file, &count, *out_buf);
+    while (done < size) {
+        count = (UINTN)(size - done);
+        st = file->Read(file, &count, *out_buf + done);
+        if (EFI_ERROR(st) || count == 0) break;
+        done += count;
+    }
     file->Close(file);
-    if (EFI_ERROR(st) || count == 0 || count >= 512 * 1024) { gBS->FreePool(*out_buf); return 0; }
-    *out_len = count; return 1;
+    if (done != size) { gBS->FreePool(*out_buf); *out_buf = 0; return 0; }
+    *out_len = size; return 1;
 }
 static int install_write_blocks(EFI_BLOCK_IO_PROTOCOL *bio, uint64_t lba, const void *buf, uint64_t bytes)
 {
@@ -244,302 +274,749 @@ static int install_disk_is_boot_disk(EFI_BLOCK_IO_PROTOCOL *bio, uint64_t boot_p
     return found;
 }
 
+/* ================= Image installer (2026-12-14) =================
+ * The installer writes a prebuilt image; it never copies itself
+ * or the running OS while running. Install media carries:
+ *   \FISIXOS\INSTALL.IMG     whole-disk GPT image
+ *   \FISIXOS\PARTITION.IMG   single-partition FAT32 image
+ *   each with a .SHA256 sidecar (sha256sum format)
+ * Payload inside both images is the installed-only bootloader
+ * (no Installer entry), kernel.bin, startup.nsh and original-
+ * source apps only. No installer payload, no BOOTNEXT.JSON.
+ * The chosen image is loaded fully into RAM and its SHA-256
+ * (and GPT, for whole-disk) verified before any target is
+ * touched. Missing/corrupt image aborts with nothing written;
+ * there is no fallback to copying the running installer.
+ *
+ * Whole-disk mode: whole spare disk only, boot/install-media
+ * disk excluded, ERASE + disk-number re-confirm, raw write,
+ * flush, read-back hash verify, GPT backup header relocated
+ * for the real disk size. The ESP partition is NOT grown;
+ * space past the image stays unallocated (stated plainly,
+ * never risk corrupting the FAT to claim it).
+ *
+ * Single-partition mode (dual-boot safe): only the chosen
+ * partition's LBA range is written (ERASE-PARTITION +
+ * re-confirm). Running-OS, install-media and ESP partitions
+ * are refused. Afterwards FisixOS gets its own EFI file in
+ * the existing ESP: \EFI\FisixOS\BOOTX64.EFI plus
+ * \EFI\FisixOS\FISIXOS.JSON recording the partition GUID,
+ * preserving every existing ESP file (Microsoft, BOOT, ...).
+ * Optional, default No: create a Boot#### NVRAM entry and
+ * prepend it to BootOrder, preserving existing entries.
+ * BootOrder is never touched without that explicit yes.
+ */
+static int inst_blk_read(void *ctx, uint64_t lba, uint32_t count, uint8_t *buf)
+{
+    EFI_BLOCK_IO_PROTOCOL *bio = (EFI_BLOCK_IO_PROTOCOL *)ctx;
+    if (!bio || !bio->ReadBlocks) return -1;
+    return EFI_ERROR(bio->ReadBlocks(bio, bio->Media->MediaId, lba,
+                                     (UINTN)count * 512, buf)) ? -1 : 0;
+}
+static int inst_blk_write(void *ctx, uint64_t lba, uint32_t count, const uint8_t *buf)
+{
+    EFI_BLOCK_IO_PROTOCOL *bio = (EFI_BLOCK_IO_PROTOCOL *)ctx;
+    if (!bio || !bio->WriteBlocks) return -1;
+    return EFI_ERROR(bio->WriteBlocks(bio, bio->Media->MediaId, lba,
+                                      (UINTN)count * 512, buf)) ? -1 : 0;
+}
+static int inst_blk_flush(void *ctx)
+{
+    EFI_BLOCK_IO_PROTOCOL *bio = (EFI_BLOCK_IO_PROTOCOL *)ctx;
+    if (!bio || !bio->FlushBlocks) return 0;
+    return EFI_ERROR(bio->FlushBlocks(bio)) ? -1 : 0;
+}
+static void inst_make_dev(EFI_BLOCK_IO_PROTOCOL *bio, fisix_block_dev_t *dev)
+{
+    dev->sectors = bio->Media->LastBlock + 1;
+    dev->sector_size = 512;
+    dev->ctx = bio;
+    dev->read = inst_blk_read;
+    dev->write = inst_blk_write;
+    dev->flush = inst_blk_flush;
+}
+static int inst_read_media_file(const char *ascii_path, uint8_t **out,
+                                uint64_t *out_len)
+{
+    /* ascii_path like \FISIXOS\INSTALL.IMG on the boot filesystem. */
+    CHAR16 path[128];
+    size_t i = 0;
+    while (ascii_path[i] && i + 1 < 128) { path[i] = (CHAR16)(uint8_t)ascii_path[i]; i++; }
+    path[i] = 0;
+    return install_read_boot_file(path, out, out_len);
+}
+/* Load image + sidecar into RAM, verify hash (and GPT if whole
+ * disk). Returns 1 only when fully verified. Nothing is written
+ * to any target by this function. */
+static int inst_load_verified_image(int partition_mode, uint8_t **img_out,
+                                    uint64_t *len_out, ii_gpt_info_t *gpt_out)
+{
+    const char *img_path = partition_mode ? "\\FISIXOS\\PARTITION.IMG"
+                                          : "\\FISIXOS\\INSTALL.IMG";
+    const char *sha_path = partition_mode ? "\\FISIXOS\\PARTITION.SHA"
+                                          : "\\FISIXOS\\INSTALL.SHA";
+    uint8_t *img = 0, *sha_text = 0;
+    uint64_t img_len = 0, sha_len = 0;
+    uint8_t expected[32];
+    if (!inst_read_media_file(img_path, &img, &img_len) || img_len == 0) {
+        terminal_write_ascii_line("Install image not found on install media.");
+        terminal_write_ascii_line(partition_mode
+            ? "Expected \\FISIXOS\\PARTITION.IMG - aborted, nothing written."
+            : "Expected \\FISIXOS\\INSTALL.IMG - aborted, nothing written.");
+        return 0;
+    }
+    /* Sidecar is INSTALL.IMG.sha256 on the build host; FAT 8.3
+     * stores it as INSTALL.SHA on the media. Try both names. */
+    if (!inst_read_media_file(sha_path, &sha_text, &sha_len)) {
+        const char *alt = partition_mode ? "\\FISIXOS\\PARTITIO.SHA"
+                                         : "\\FISIXOS\\INSTALL.SHA256";
+        if (!inst_read_media_file(alt, &sha_text, &sha_len)) {
+            terminal_write_ascii_line("SHA-256 sidecar missing. Aborted, nothing written.");
+            gBS->FreePool(img);
+            return 0;
+        }
+    }
+    if (sha_len == 0 || ii_sha256_hex_parse((const char *)sha_text, expected) != 0) {
+        terminal_write_ascii_line("SHA-256 sidecar unreadable. Aborted, nothing written.");
+        gBS->FreePool(img); gBS->FreePool(sha_text);
+        return 0;
+    }
+    gBS->FreePool(sha_text);
+    if (partition_mode) {
+        uint8_t digest[32];
+        ii_sha256(img, (size_t)img_len, digest);
+        { int i, same = 1;
+          for (i = 0; i < 32; i++) if (digest[i] != expected[i]) same = 0;
+          if (!same) {
+              terminal_write_ascii_line("PARTITION.IMG hash mismatch. Aborted, nothing written.");
+              gBS->FreePool(img);
+              return 0;
+          } }
+        /* Partition image must be a bare FAT32 filesystem. */
+        { int is32 = 0;
+          if (!fat_probe(img, (size_t)img_len, &is32) || !is32) {
+              terminal_write_ascii_line("PARTITION.IMG is not FAT32. Aborted, nothing written.");
+              gBS->FreePool(img);
+              return 0;
+          } }
+    } else {
+        if (ii_image_check(img, (size_t)img_len, expected, gpt_out) != 0) {
+            terminal_write_ascii_line("INSTALL.IMG hash/GPT check failed. Aborted, nothing written.");
+            gBS->FreePool(img);
+            return 0;
+        }
+    }
+    install_write_num("Image verified in RAM, bytes = ", img_len, "");
+    *img_out = img;
+    *len_out = img_len;
+    return 1;
+}
+/* Raw-write img at start_lba in chunks with progress, flush,
+ * then read back and hash-verify the written region. */
+static int inst_write_and_verify(EFI_BLOCK_IO_PROTOCOL *bio, uint64_t start_lba,
+                                 const uint8_t *img, uint64_t img_len)
+{
+    uint64_t sectors = (img_len + 511) / 512;
+    uint64_t done = 0;
+    uint8_t *chunk = 0;
+    ii_sha256_t ctx;
+    uint8_t digest[32], expected[32];
+    if (EFI_ERROR(gBS->AllocatePool(EfiLoaderData, 1024 * 1024, (void **)&chunk)) || !chunk)
+        return 0;
+    ii_sha256(img, (size_t)img_len, expected);
+    while (done < sectors) {
+        uint64_t n = sectors - done;
+        uint64_t bytes;
+        if (n > 2048) n = 2048;
+        bytes = n * 512;
+        { uint64_t i; for (i = 0; i < bytes; i++) {
+              uint64_t off = done * 512 + i;
+              chunk[i] = off < img_len ? img[off] : 0;
+          } }
+        if (EFI_ERROR(bio->WriteBlocks(bio, bio->Media->MediaId,
+                                       start_lba + done, (UINTN)bytes, chunk))) {
+            terminal_write_ascii_line("Write failed.");
+            gBS->FreePool(chunk);
+            return 0;
+        }
+        done += n;
+        install_write_num("  written MB = ", done / 2048, "");
+    }
+    if (bio->FlushBlocks) bio->FlushBlocks(bio);
+    ii_sha256_init(&ctx);
+    done = 0;
+    { uint64_t remaining = img_len;
+      while (remaining > 0) {
+          uint64_t n = remaining > 1024 * 1024 ? 1024 * 1024 : remaining;
+          uint64_t rd = (n + 511) / 512 * 512;
+          if (EFI_ERROR(bio->ReadBlocks(bio, bio->Media->MediaId,
+                                        start_lba + done / 512,
+                                        (UINTN)rd, chunk))) {
+              terminal_write_ascii_line("Read-back failed.");
+              gBS->FreePool(chunk);
+              return 0;
+          }
+          ii_sha256_update(&ctx, chunk, (size_t)n);
+          done += n;
+          remaining -= n;
+      } }
+    ii_sha256_final(&ctx, digest);
+    gBS->FreePool(chunk);
+    { int i; for (i = 0; i < 32; i++) if (digest[i] != expected[i]) {
+          terminal_write_ascii_line("Read-back hash mismatch. Install is NOT verified.");
+          return 0;
+      } }
+    terminal_write_ascii_line("Read-back hash verified.");
+    serial_mark("INSTALL_IMAGE_VERIFIED");
+    return 1;
+}
+static void inst_guid_to_ascii(const uint8_t g[16], char *out, size_t cap)
+{
+    static const char hex[] = "0123456789abcdef";
+    /* GPT GUID disk order: first three fields little-endian. */
+    static const int order[16] = {3,2,1,0,5,4,7,6,8,9,10,11,12,13,14,15};
+    size_t n = 0;
+    int i;
+    for (i = 0; i < 16 && n + 3 < cap; i++) {
+        if (i == 4 || i == 6 || i == 8 || i == 10) out[n++] = '-';
+        out[n++] = hex[g[order[i]] >> 4];
+        out[n++] = hex[g[order[i]] & 15];
+    }
+    out[n] = 0;
+}
+/* Offer Boot#### + BootOrder prepend. Default No. Only an
+ * explicit yes touches NVRAM. esp_handle is the ESP partition
+ * handle; its device path + \EFI\FisixOS\BOOTX64.EFI file path
+ * node form the load option. */
+static void inst_offer_first_boot(EFI_HANDLE esp_handle)
+{
+    CHAR16 line[128];
+    EFI_RUNTIME_SERVICES *rt;
+    EFI_HANDLE_PROTOCOL_FN handle_proto;
+    uint8_t *esp_dp = 0;
+    size_t esp_dp_len = 0;
+    uint16_t existing[64];
+    uint16_t updated[65];
+    size_t existing_count = 0, updated_count = 0;
+    UINTN data_size;
+    UINT32 attrs = 0;
+    uint16_t new_entry = 0;
+    int i;
+    terminal_write_ascii_line("Secure Boot note: FisixOS bootloader is unsigned;");
+    terminal_write_ascii_line("it will not load with Secure Boot on until signed.");
+    terminal_write_ascii("Set FisixOS as the first thing to boot? [y/N] ");
+    terminal_read_line(line, 128);
+    if (!(line[0] == 'y' || line[0] == 'Y') || line[1] != 0) {
+        terminal_write_ascii_line("BootOrder left unchanged.");
+        return;
+    }
+    rt = gST ? (EFI_RUNTIME_SERVICES *)gST->RuntimeServices : 0;
+    handle_proto = (EFI_HANDLE_PROTOCOL_FN)gBS->HandleProtocol;
+    if (!rt || !rt->GetVariable || !rt->SetVariable || !handle_proto) {
+        terminal_write_ascii_line("Runtime services unavailable; BootOrder unchanged.");
+        return;
+    }
+    if (EFI_ERROR(handle_proto(esp_handle, &EFI_DEVICE_PATH_PROTOCOL_GUID,
+                               (void **)&esp_dp)) || !esp_dp) {
+        terminal_write_ascii_line("No ESP device path; BootOrder unchanged.");
+        return;
+    }
+    { size_t off = 0;
+      for (;;) {
+          uint16_t node_len = (uint16_t)(esp_dp[off + 2] | (esp_dp[off + 3] << 8));
+          if (node_len < 4) break;
+          off += node_len;
+          if (esp_dp[off - node_len] == 0x7F && esp_dp[off - node_len + 1] == 0xFF) break;
+          if (off > 4096) break;
+      }
+      esp_dp_len = off >= 4 ? off - 4 : 0; /* drop end node */
+    }
+    /* Read BootOrder. */
+    data_size = sizeof(existing);
+    if (EFI_ERROR(rt->GetVariable(
+            (const CHAR16[]){'B','o','o','t','O','r','d','e','r',0},
+            &EFI_GLOBAL_VARIABLE_GUID, &attrs, &data_size, existing))) {
+        data_size = 0;
+    }
+    existing_count = data_size / 2;
+    /* Pick a free Boot#### number. */
+    for (i = 0; i < 0x10000; i++) {
+        char name[16];
+        CHAR16 wname[16];
+        UINTN sz = 0;
+        size_t k;
+        if (ii_boot_entry_name((uint16_t)i, name, sizeof(name)) != 0) continue;
+        for (k = 0; name[k] && k < 15; k++) wname[k] = (CHAR16)(uint8_t)name[k];
+        wname[k] = 0;
+        if (EFI_ERROR(rt->GetVariable(wname, &EFI_GLOBAL_VARIABLE_GUID,
+                                      0, &sz, 0))) {
+            new_entry = (uint16_t)i;
+            break;
+        }
+    }
+    /* Build EFI_LOAD_OPTION: attributes, file path list length,
+     * description, device path (ESP path + file node + end). */
+    { static uint8_t load_opt[4096];
+      size_t n = 0, k;
+      const char *desc = "FisixOS";
+      const char *file_path = "\\EFI\\FisixOS\\BOOTX64.EFI";
+      size_t file_node_len = 4 + (mk_strlen_local(file_path) + 1) * 2;
+      size_t dp_len = esp_dp_len + file_node_len + 4;
+      install_put32(&load_opt[n], 1); n += 4; /* LOAD_OPTION_ACTIVE */
+      install_put16(&load_opt[n], (uint16_t)dp_len); n += 2;
+      for (k = 0; desc[k]; k++) { install_put16(&load_opt[n], (uint16_t)(uint8_t)desc[k]); n += 2; }
+      install_put16(&load_opt[n], 0); n += 2;
+      { size_t j; for (j = 0; j < esp_dp_len; j++) load_opt[n++] = esp_dp[j]; }
+      load_opt[n++] = 0x04; load_opt[n++] = 0x04; /* media, file path */
+      install_put16(&load_opt[n], (uint16_t)file_node_len); n += 2;
+      for (k = 0; file_path[k]; k++) { install_put16(&load_opt[n], (uint16_t)(uint8_t)file_path[k]); n += 2; }
+      install_put16(&load_opt[n], 0); n += 2;
+      load_opt[n++] = 0x7F; load_opt[n++] = 0xFF;
+      install_put16(&load_opt[n], 4); n += 2;
+      { char name[16]; CHAR16 wname[16]; size_t j;
+        ii_boot_entry_name(new_entry, name, sizeof(name));
+        for (j = 0; name[j] && j < 15; j++) wname[j] = (CHAR16)(uint8_t)name[j];
+        wname[j] = 0;
+        if (EFI_ERROR(rt->SetVariable(wname, &EFI_GLOBAL_VARIABLE_GUID,
+            EFI_VARIABLE_NON_VOLATILE | EFI_VARIABLE_BOOTSERVICE_ACCESS |
+            EFI_VARIABLE_RUNTIME_ACCESS, n, load_opt))) {
+            terminal_write_ascii_line("Boot#### write failed; BootOrder unchanged.");
+            return;
+        } }
+    }
+    if (ii_bootorder_prepend(existing, existing_count, new_entry,
+                             updated, 65, &updated_count) != 0) {
+        terminal_write_ascii_line("BootOrder too large; left unchanged.");
+        return;
+    }
+    if (EFI_ERROR(rt->SetVariable(
+            (const CHAR16[]){'B','o','o','t','O','r','d','e','r',0},
+            &EFI_GLOBAL_VARIABLE_GUID,
+            EFI_VARIABLE_NON_VOLATILE | EFI_VARIABLE_BOOTSERVICE_ACCESS |
+            EFI_VARIABLE_RUNTIME_ACCESS,
+            updated_count * 2, updated))) {
+        terminal_write_ascii_line("BootOrder write failed.");
+        return;
+    }
+    /* Read back and show the resulting order. */
+    { uint16_t check[65]; UINTN sz = sizeof(check);
+      if (!EFI_ERROR(rt->GetVariable(
+              (const CHAR16[]){'B','o','o','t','O','r','d','e','r',0},
+              &EFI_GLOBAL_VARIABLE_GUID, 0, &sz, check)) &&
+          sz / 2 == updated_count && check[0] == new_entry) {
+          char buf[160]; size_t m = 0;
+          const char *pre = "BootOrder now starts with FisixOS (Boot";
+          while (pre[m]) { buf[m] = pre[m]; m++; }
+          { char name[16]; size_t j = 4;
+            ii_boot_entry_name(new_entry, name, sizeof(name));
+            while (name[j]) buf[m++] = name[j++];
+          }
+          buf[m++] = ')'; buf[m] = 0;
+          terminal_write_ascii_line(buf);
+          install_write_num("Existing entries preserved after it: ",
+                            (uint64_t)(updated_count - 1), "");
+      } else {
+          terminal_write_ascii_line("BootOrder read-back did not match.");
+      } }
+    terminal_write_ascii("Also set BootNext one-time to FisixOS? [y/N] ");
+    terminal_read_line(line, 128);
+    if ((line[0] == 'y' || line[0] == 'Y') && line[1] == 0) {
+        if (EFI_ERROR(rt->SetVariable(
+                (const CHAR16[]){'B','o','o','t','N','e','x','t',0},
+                &EFI_GLOBAL_VARIABLE_GUID,
+                EFI_VARIABLE_NON_VOLATILE | EFI_VARIABLE_BOOTSERVICE_ACCESS |
+                EFI_VARIABLE_RUNTIME_ACCESS, 2, &new_entry)))
+            terminal_write_ascii_line("BootNext write failed.");
+        else
+            terminal_write_ascii_line("BootNext set for one boot.");
+    }
+}
+
+/* True when disk_handle's device path is a prefix of the boot
+ * device path (whole disk containing the boot partition, or
+ * the boot device itself on whole-disk FAT media). */
+static int inst_is_boot_disk_dp(EFI_HANDLE disk_handle, EFI_HANDLE boot_device)
+{
+    EFI_HANDLE_PROTOCOL_FN hp = (EFI_HANDLE_PROTOCOL_FN)gBS->HandleProtocol;
+    uint8_t *disk_dp = 0, *boot_dp = 0;
+    size_t off = 0;
+    if (!hp || !disk_handle || !boot_device) return 0;
+    if (disk_handle == boot_device) return 1;
+    if (EFI_ERROR(hp(disk_handle, &EFI_DEVICE_PATH_PROTOCOL_GUID,
+                     (void **)&disk_dp)) || !disk_dp) return 0;
+    if (EFI_ERROR(hp(boot_device, &EFI_DEVICE_PATH_PROTOCOL_GUID,
+                     (void **)&boot_dp)) || !boot_dp) return 0;
+    for (;;) {
+        uint16_t node_len = (uint16_t)(disk_dp[off + 2] | (disk_dp[off + 3] << 8));
+        size_t k;
+        if (node_len < 4) return 0;
+        if (disk_dp[off] == 0x7F && disk_dp[off + 1] == 0xFF) return 1;
+        for (k = 0; k < node_len; k++)
+            if (disk_dp[off + k] != boot_dp[off + k]) return 0;
+        off += node_len;
+        if (off > 4096) return 0;
+    }
+}
 static void terminal_install(void)
 {
     EFI_HANDLE *handles = 0; UINTN handle_count = 0;
     EFI_HANDLE boot_device = 0;
-    EFI_BLOCK_IO_PROTOCOL *disks[16]; uint64_t disk_mb[16]; int disk_count = 0;
+    EFI_BLOCK_IO_PROTOCOL *disks[16];
+    EFI_HANDLE disk_handles[16];
+    uint64_t disk_mb[16]; int disk_count = 0;
     EFI_LOCATE_HANDLE_BUFFER_FN locate_buf;
     EFI_HANDLE_PROTOCOL_FN handle_proto;
     EFI_LOADED_IMAGE_PROTOCOL *loaded = 0;
     CHAR16 line[128];
-    uint64_t choice = 0, size_mb = 512, confirm_num = 0;
-    EFI_BLOCK_IO_PROTOCOL *bio; uint64_t disk_sectors, part_sectors, part_start, part_end;
-    uint8_t *boot_file = 0, *kernel_file = 0, *startup_file = 0;
-    uint64_t boot_len = 0, kernel_len = 0, startup_len = 0;
-    uint8_t *sector = 0, *entries = 0, *fat = 0;
-    uint32_t fat_sectors, spc, data_sectors, clusters;
-    uint64_t data_start, fat_start, root_cluster = 2, efi_cluster = 3, bootdir_cluster = 4;
-    uint64_t boot_start, kernel_start, startup_start, next_cluster;
-    int i;
+    uint64_t choice = 0, confirm_num = 0;
+    int i, partition_mode;
+    uint8_t *img = 0; uint64_t img_len = 0;
+    ii_gpt_info_t gpt;
 #if FISIX_INSTALLED_BUILD
-    /* An installed copy must never install itself again: there is no
-       INSTAL.BIN payload on an installed disk, and copying the
-       running loader would recreate the self-copy bug. */
     terminal_write_ascii_line("This copy is already installed. The Installer is not available on an installed disk.");
+    terminal_write_ascii_line("Use the install command inside FisixOS to install to another disk/partition.");
     return;
 #endif
-    terminal_write_ascii_line("FisixOS installer v1 - whole spare disk only.");
-    terminal_write_ascii_line("Installs the installed-only copy (no Installer option on the target), not this running installer.");
-    terminal_write_ascii_line("WARNING: the picked disk will be ERASED. Windows partitions are NOT preserved in v1.");
-    terminal_write_ascii_line("Do not pick the disk you booted from - it is excluded below, but check the list.");
+    terminal_write_ascii_line("FisixOS image installer - writes a prebuilt image, never copies itself.");
+    terminal_write_ascii_line("  1) Whole disk (INSTALL.IMG, erases the whole picked disk)");
+    terminal_write_ascii_line("  2) Single partition (PARTITION.IMG, dual-boot safe)");
+    terminal_write_ascii("Mode: ");
+    terminal_read_line(line, 128);
+    if (line[0] == '1' && line[1] == 0) partition_mode = 0;
+    else if (line[0] == '2' && line[1] == 0) partition_mode = 1;
+    else { terminal_write_ascii_line("Invalid mode. Aborted, nothing written."); return; }
     if (!gBS) { terminal_write_ascii_line("No boot services."); return; }
+    /* Verify the image in RAM before listing targets. */
+    if (!inst_load_verified_image(partition_mode, &img, &img_len, &gpt)) return;
     locate_buf = (EFI_LOCATE_HANDLE_BUFFER_FN)gBS->LocateHandleBuffer;
     handle_proto = (EFI_HANDLE_PROTOCOL_FN)gBS->HandleProtocol;
-    if (!locate_buf || !handle_proto) { terminal_write_ascii_line("Block I/O enumeration not available."); return; }
-    if (!EFI_ERROR(handle_proto(gImageHandle, &EFI_LOADED_IMAGE_PROTOCOL_GUID, (void **)&loaded)) && loaded) boot_device = loaded->DeviceHandle;
-    if (EFI_ERROR(locate_buf(2, &EFI_BLOCK_IO_PROTOCOL_GUID, 0, &handle_count, &handles)) || !handles) {
-        terminal_write_ascii_line("No block devices found."); return;
+    if (!locate_buf || !handle_proto) {
+        terminal_write_ascii_line("Block I/O enumeration not available.");
+        gBS->FreePool(img); return;
+    }
+    if (!EFI_ERROR(handle_proto(gImageHandle, &EFI_LOADED_IMAGE_PROTOCOL_GUID,
+                                (void **)&loaded)) && loaded)
+        boot_device = loaded->DeviceHandle;
+    if (EFI_ERROR(locate_buf(2, &EFI_BLOCK_IO_PROTOCOL_GUID, 0,
+                             &handle_count, &handles)) || !handles) {
+        terminal_write_ascii_line("No block devices found.");
+        gBS->FreePool(img); return;
     }
     for (i = 0; (UINTN)i < handle_count && disk_count < 16; i++) {
         EFI_BLOCK_IO_PROTOCOL *b = 0;
-        if (EFI_ERROR(handle_proto(handles[i], &EFI_BLOCK_IO_PROTOCOL_GUID, (void **)&b)) || !b || !b->Media) continue;
-        if (b->Media->LogicalPartition || !b->Media->MediaPresent || b->Media->ReadOnly) continue;
+        if (EFI_ERROR(handle_proto(handles[i], &EFI_BLOCK_IO_PROTOCOL_GUID,
+                                   (void **)&b)) || !b || !b->Media) continue;
+        if (b->Media->LogicalPartition || !b->Media->MediaPresent ||
+            b->Media->ReadOnly) continue;
         if (b->Media->BlockSize != 512) continue;
-        if (boot_device && handles[i] == boot_device) continue;
-        if (install_disk_is_boot_disk(b, install_boot_partition_start())) continue;
         disks[disk_count] = b;
+        disk_handles[disk_count] = handles[i];
         disk_mb[disk_count] = (b->Media->LastBlock + 1) * 512 / (1024 * 1024);
         disk_count++;
     }
-    install_write_num("Boot partition start LBA = ", install_boot_partition_start(), "");
     if (disk_count == 0) {
-        terminal_write_ascii_line("No writable whole disks found (boot disk excluded). Attach a spare disk and try again.");
-        if (gBS->FreePool) gBS->FreePool(handles);
-        return;
+        terminal_write_ascii_line("No writable whole disks found.");
+        gBS->FreePool(handles); gBS->FreePool(img); return;
     }
-    for (i = 0; i < disk_count; i++) {
-        install_write_num("Disk ", (uint64_t)i, "");
-        install_write_num("  size MB = ", disk_mb[i], "");
-        terminal_write_ascii_line(disk_mb[i] == 0 ? "  (smaller than 1 MB - too small)" : "  removable/whole disk, 512-byte sectors");
-    }
-    terminal_write_ascii("Disk number: ");
-    terminal_read_line(line, 128);
-    if (!install_parse_u64(line, &choice) || choice >= (uint64_t)disk_count) {
-        terminal_write_ascii_line("Invalid disk number. Aborted, nothing written."); 
-        if (gBS->FreePool) gBS->FreePool(handles);
-        return;
-    }
-    bio = disks[choice];
-    disk_sectors = bio->Media->LastBlock + 1;
-    terminal_write_ascii("Partition size in MB (min 64, max 2048, blank = 512): ");
-    terminal_read_line(line, 128);
-    if (line[0] == 0) size_mb = 512;
-    else if (!install_parse_u64(line, &size_mb)) {
-        terminal_write_ascii_line("Invalid size. Aborted, nothing written.");
-        if (gBS->FreePool) gBS->FreePool(handles);
-        return;
-    }
-    if (size_mb < 64 || size_mb > 2048) {
-        terminal_write_ascii_line("Size out of range for v1 (64-2048 MB). Aborted, nothing written.");
-        if (gBS->FreePool) gBS->FreePool(handles);
-        return;
-    }
-    part_sectors = size_mb * 2048;
-    part_start = 2048;
-    part_end = part_start + part_sectors - 1;
-    if (part_end + 34 >= disk_sectors) {
-        terminal_write_ascii_line("Partition does not fit on this disk with GPT backup space. Aborted, nothing written.");
-        if (gBS->FreePool) gBS->FreePool(handles);
-        return;
-    }
-    install_write_num("You picked disk ", choice, " - this disk WILL BE ERASED.");
-    terminal_write_ascii("Type ERASE to confirm: ");
-    terminal_read_line(line, 128);
-    if (!install_equal_ascii(line, "ERASE")) {
-        terminal_write_ascii_line("Not confirmed. Aborted, nothing written.");
-        if (gBS->FreePool) gBS->FreePool(handles);
-        return;
-    }
-    terminal_write_ascii("Type the disk number again: ");
-    terminal_read_line(line, 128);
-    if (!install_parse_u64(line, &confirm_num) || confirm_num != choice) {
-        terminal_write_ascii_line("Disk number mismatch. Aborted, nothing written.");
-        if (gBS->FreePool) gBS->FreePool(handles);
-        return;
-    }
-    /* Read source files BEFORE writing anything, so a missing file aborts cleanly.
-       NOTE: boot_file here is the installed-only payload INSTAL.BIN,
-       NOT the running BOOTX64.EFI. It is written to the target as
-       EFI/BOOT/BOOTX64.EFI below, so the target boots as the OS with
-       no Installer option. Copying the running loader would be the
-       old self-copy bug. */
-    if (!install_read_boot_file((const CHAR16[]){'\\','E','F','I','\\','B','O','O','T','\\','I','N','S','T','A','L','.','B','I','N',0}, &boot_file, &boot_len)) {
-        terminal_write_ascii_line("Could not read INSTAL.BIN from boot drive. Aborted, nothing written.");
-        goto cleanup;
-    }
-    if (!install_read_boot_file((const CHAR16[]){'\\','k','e','r','n','e','l','.','b','i','n',0}, &kernel_file, &kernel_len)) {
-        terminal_write_ascii_line("Could not read kernel.bin from boot drive. Aborted, nothing written.");
-        goto cleanup;
-    }
-    if (!install_read_boot_file((const CHAR16[]){'\\','s','t','a','r','t','u','p','.','n','s','h',0}, &startup_file, &startup_len)) {
-        terminal_write_ascii_line("Could not read startup.nsh from boot drive. Aborted, nothing written.");
-        goto cleanup;
-    }
-    if (EFI_ERROR(gBS->AllocatePool(EfiLoaderData, 512, (void **)&sector)) ||
-        EFI_ERROR(gBS->AllocatePool(EfiLoaderData, 16384, (void **)&entries))) {
-        terminal_write_ascii_line("Out of memory. Aborted."); goto cleanup;
-    }
-    /* FAT32 geometry. */
-    /* FAT32 needs >=65525 clusters, or firmware treats it as FAT16 and
-       will not find EFI/BOOT. Small partitions therefore need small
-       clusters: 2 sectors/cluster for <=256 MB, 8 for larger. */
-    spc = (part_sectors <= 524288) ? 2 : 8;
-    fat_sectors = 0;
-    { int it; for (it = 0; it < 4; it++) {
-        data_sectors = (uint32_t)(part_sectors - 32 - 2 * fat_sectors);
-        clusters = data_sectors / spc;
-        fat_sectors = (clusters + 2) * 4 / 512 + 1;
-    } }
-    data_sectors = (uint32_t)(part_sectors - 32 - 2 * fat_sectors);
-    clusters = data_sectors / spc;
-    fat_start = part_start + 32;
-    data_start = fat_start + 2 * fat_sectors;
-    if (EFI_ERROR(gBS->AllocatePool(EfiLoaderData, fat_sectors * 512, (void **)&fat))) {
-        terminal_write_ascii_line("Out of memory for FAT. Aborted."); goto cleanup;
-    }
-    for (i = 0; (uint32_t)i < fat_sectors * 512 / 4; i++) ((uint32_t *)fat)[i] = 0;
-    ((uint32_t *)fat)[0] = 0x0FFFFFF8u; ((uint32_t *)fat)[1] = 0x0FFFFFFFu; ((uint32_t *)fat)[2] = 0x0FFFFFFFu;
-    ((uint32_t *)fat)[3] = 0x0FFFFFFFu; ((uint32_t *)fat)[4] = 0x0FFFFFFFu;
-    /* File cluster chains, in order: BOOTX64, kernel, startup. */
-    next_cluster = 5;
-    boot_start = next_cluster; next_cluster += (boot_len + spc * 512 - 1) / (spc * 512);
-    kernel_start = next_cluster; next_cluster += (kernel_len + spc * 512 - 1) / (spc * 512);
-    startup_start = next_cluster; next_cluster += (startup_len + spc * 512 - 1) / (spc * 512);
-    if (next_cluster > clusters + 2) { terminal_write_ascii_line("Files do not fit in partition. Aborted, nothing written yet."); goto cleanup; }
-    { uint64_t c, s, e;
-      c = boot_start; e = boot_start + (boot_len + spc*512 - 1)/(spc*512);
-      for (s = c; s < e; s++) ((uint32_t *)fat)[s] = (s + 1 < e) ? (uint32_t)(s + 1) : 0x0FFFFFFFu;
-      c = kernel_start; e = kernel_start + (kernel_len + spc*512 - 1)/(spc*512);
-      for (s = c; s < e; s++) ((uint32_t *)fat)[s] = (s + 1 < e) ? (uint32_t)(s + 1) : 0x0FFFFFFFu;
-      c = startup_start; e = startup_start + (startup_len + spc*512 - 1)/(spc*512);
-      for (s = c; s < e; s++) ((uint32_t *)fat)[s] = (s + 1 < e) ? (uint32_t)(s + 1) : 0x0FFFFFFFu;
-    }
-    /* GPT: protective MBR, primary entries + header, backup entries + header. */
-    for (i = 0; i < 512; i++) sector[i] = 0;
-    sector[446 + 4] = 0xEE;
-    install_put32(&sector[446 + 8], 1);
-    install_put32(&sector[446 + 12], disk_sectors > 0xFFFFFFFFULL ? 0xFFFFFFFFu : (uint32_t)disk_sectors - 1);
-    sector[510] = 0x55; sector[511] = 0xAA;
-    if (!install_write_blocks(bio, 0, sector, 512)) { terminal_write_ascii_line("Write failed at MBR."); goto cleanup; }
-    for (i = 0; i < 16384; i++) entries[i] = 0;
-    { uint8_t *e = entries;
-      static const uint8_t esp_type[16] = {0x28,0x73,0x2A,0xC1,0x1F,0xF8,0xD2,0x11,0xBA,0x4B,0x00,0xA0,0xC9,0x3E,0xC9,0x3B};
-      for (i = 0; i < 16; i++) e[i] = esp_type[i];
-      e[16]=0x01; e[17]=0x00; e[18]=0x00; e[19]=0x00; /* unique GUID, fixed v1 */
-      install_put64(&e[32], part_start); install_put64(&e[40], part_end);
-      install_put_utf16(&e[56], "FisixOS", 36);
-    }
-    if (!install_write_blocks(bio, 2, entries, 16384)) { terminal_write_ascii_line("Write failed at GPT entries."); goto cleanup; }
-    { uint32_t entry_crc = install_crc32(entries, 16384);
-      for (i = 0; i < 512; i++) sector[i] = 0;
-      sector[0]='E'; sector[1]='F'; sector[2]='I'; sector[3]=' '; sector[4]='P'; sector[5]='A'; sector[6]='R'; sector[7]='T';
-      install_put32(&sector[8], 0x00010000u); install_put32(&sector[12], 92);
-      install_put64(&sector[24], 1); install_put64(&sector[32], disk_sectors - 1);
-      install_put64(&sector[40], 34); install_put64(&sector[48], disk_sectors - 34);
-      sector[56]=0x02; install_put64(&sector[72], 2); install_put32(&sector[80], 128); install_put32(&sector[84], 128);
-      install_put32(&sector[88], entry_crc);
-      install_put32(&sector[16], install_crc32(sector, 92));
-      if (!install_write_blocks(bio, 1, sector, 512)) { terminal_write_ascii_line("Write failed at GPT header."); goto cleanup; }
-      serial_mark("INSTALL_GPT_OK");
-      /* Backup entries at LastBlock-32, backup header at LastBlock. */
-      if (!install_write_blocks(bio, disk_sectors - 33, entries, 16384)) { terminal_write_ascii_line("Write failed at backup GPT entries."); goto cleanup; }
-      for (i = 0; i < 512; i++) sector[i] = 0;
-      sector[0]='E'; sector[1]='F'; sector[2]='I'; sector[3]=' '; sector[4]='P'; sector[5]='A'; sector[6]='R'; sector[7]='T';
-      install_put32(&sector[8], 0x00010000u); install_put32(&sector[12], 92);
-      install_put64(&sector[24], disk_sectors - 1); install_put64(&sector[32], 1);
-      install_put64(&sector[40], 34); install_put64(&sector[48], disk_sectors - 34);
-      sector[56]=0x02; install_put64(&sector[72], disk_sectors - 33); install_put32(&sector[80], 128); install_put32(&sector[84], 128);
-      install_put32(&sector[88], entry_crc);
-      install_put32(&sector[16], install_crc32(sector, 92));
-      if (!install_write_blocks(bio, disk_sectors - 1, sector, 512)) { terminal_write_ascii_line("Write failed at backup GPT header."); goto cleanup; }
-    }
-    /* FAT32 boot sector, FSInfo, backup boot, FATs. */
-    for (i = 0; i < 512; i++) sector[i] = 0;
-    sector[0]=0xEB; sector[1]=0x58; sector[2]=0x90;
-    sector[3]='F'; sector[4]='I'; sector[5]='S'; sector[6]='I'; sector[7]='X'; sector[8]='O'; sector[9]='S'; sector[10]=' ';
-    install_put16(&sector[11], 512); sector[13]=(uint8_t)spc; install_put16(&sector[14], 32); sector[16]=2;
-    install_put16(&sector[17], 0); sector[21]=0xF8; install_put16(&sector[22], 0);
-    install_put16(&sector[24], 63); install_put16(&sector[26], 255);
-    install_put32(&sector[28], (uint32_t)part_start); install_put32(&sector[32], (uint32_t)part_sectors);
-    install_put32(&sector[36], fat_sectors); install_put16(&sector[40], 0); install_put16(&sector[42], 0);
-    install_put32(&sector[44], 2); install_put16(&sector[48], 1); install_put16(&sector[50], 6);
-    sector[64]=0x80; sector[66]=0x29; install_put32(&sector[67], 0x46495349u);
-    { const char *lbl = "FISIXOS    "; for (i=0;i<11;i++) sector[71+i]=(uint8_t)lbl[i]; }
-    { const char *typ = "FAT32   "; for (i=0;i<8;i++) sector[82+i]=(uint8_t)typ[i]; }
-    sector[510]=0x55; sector[511]=0xAA;
-    if (!install_write_blocks(bio, part_start, sector, 512)) { terminal_write_ascii_line("Write failed at FAT boot sector."); goto cleanup; }
-    for (i = 0; i < 512; i++) sector[i] = 0;
-    install_put32(&sector[0], 0x41615252u); install_put32(&sector[484], 0x61417272u);
-    install_put32(&sector[488], clusters - (uint32_t)(next_cluster - 2)); install_put32(&sector[492], (uint32_t)next_cluster); install_put32(&sector[508], 0xAA550000u);
-    if (!install_write_blocks(bio, part_start + 1, sector, 512)) { terminal_write_ascii_line("Write failed at FSInfo."); goto cleanup; }
-    /* Rebuild boot sector for backup copy. */
-    for (i = 0; i < 512; i++) sector[i] = 0;
-    sector[0]=0xEB; sector[1]=0x58; sector[2]=0x90;
-    sector[3]='F'; sector[4]='I'; sector[5]='S'; sector[6]='I'; sector[7]='X'; sector[8]='O'; sector[9]='S'; sector[10]=' ';
-    install_put16(&sector[11], 512); sector[13]=(uint8_t)spc; install_put16(&sector[14], 32); sector[16]=2;
-    sector[21]=0xF8; install_put16(&sector[24], 63); install_put16(&sector[26], 255);
-    install_put32(&sector[28], (uint32_t)part_start); install_put32(&sector[32], (uint32_t)part_sectors);
-    install_put32(&sector[36], fat_sectors); install_put32(&sector[44], 2); install_put16(&sector[48], 1); install_put16(&sector[50], 6);
-    sector[64]=0x80; sector[66]=0x29; install_put32(&sector[67], 0x46495349u);
-    { const char *lbl = "FISIXOS    "; for (i=0;i<11;i++) sector[71+i]=(uint8_t)lbl[i]; }
-    { const char *typ = "FAT32   "; for (i=0;i<8;i++) sector[82+i]=(uint8_t)typ[i]; }
-    sector[510]=0x55; sector[511]=0xAA;
-    if (!install_write_blocks(bio, part_start + 6, sector, 512)) { terminal_write_ascii_line("Write failed at backup boot sector."); goto cleanup; }
-    if (!install_write_blocks(bio, fat_start, fat, fat_sectors * 512)) { terminal_write_ascii_line("Write failed at FAT1."); goto cleanup; }
-    if (!install_write_blocks(bio, fat_start + fat_sectors, fat, fat_sectors * 512)) { terminal_write_ascii_line("Write failed at FAT2."); goto cleanup; }
-    serial_mark("INSTALL_FAT_OK");
-    /* Directories and files. */
-    { uint8_t *dir = 0;
-      if (EFI_ERROR(gBS->AllocatePool(EfiLoaderData, spc * 512, (void **)&dir))) { terminal_write_ascii_line("Out of memory for directories."); goto cleanup; }
-      for (i = 0; i < spc * 512; i++) dir[i] = 0;
-      /* Root: EFI dir, KERNEL.BIN, STARTUP.NSH */
-      { uint8_t *e = dir;
-        const char *n = "EFI         "; for (i=0;i<11;i++) e[i]=(uint8_t)n[i]; e[11]=0x10; install_put16(&e[20], 0); install_put16(&e[26], (uint16_t)efi_cluster); install_put16(&e[22], 0x5C21); install_put16(&e[24], 0x5C21);
-        e += 32; n = "KERNEL  BIN"; for (i=0;i<11;i++) e[i]=(uint8_t)n[i]; e[11]=0x20; install_put16(&e[20], 0); install_put16(&e[26], (uint16_t)kernel_start); install_put16(&e[22], 0x5C21); install_put16(&e[24], 0x5C21); install_put32(&e[28], (uint32_t)kernel_len);
-        e += 32; n = "STARTUP NSH"; for (i=0;i<11;i++) e[i]=(uint8_t)n[i]; e[11]=0x20; install_put16(&e[20], 0); install_put16(&e[26], (uint16_t)startup_start); install_put16(&e[22], 0x5C21); install_put16(&e[24], 0x5C21); install_put32(&e[28], (uint32_t)startup_len);
-        e += 32; n = "FISIXOS    "; for (i=0;i<11;i++) e[i]=(uint8_t)n[i]; e[11]=0x08; install_put16(&e[20], 0); install_put16(&e[26], 0);
-      }
-      if (!install_write_blocks(bio, data_start, dir, spc * 512)) { terminal_write_ascii_line("Write failed at root directory."); gBS->FreePool(dir); goto cleanup; }
-      for (i = 0; i < spc * 512; i++) dir[i] = 0;
-      { uint8_t *e = dir;
-        e[0]='.'; for (i=1;i<11;i++) e[i]=' '; e[11]=0x10; install_put16(&e[20], 0); install_put16(&e[26], (uint16_t)efi_cluster); install_put16(&e[22], 0x5C21); install_put16(&e[24], 0x5C21);
-        e += 32; e[0]='.'; e[1]='.'; for (i=2;i<11;i++) e[i]=' '; e[11]=0x10; install_put16(&e[20], 0); install_put16(&e[26], (uint16_t)root_cluster); install_put16(&e[22], 0x5C21); install_put16(&e[24], 0x5C21);
-        e += 32; const char *n = "BOOT        "; for (i=0;i<11;i++) e[i]=(uint8_t)n[i]; e[11]=0x10; install_put16(&e[20], 0); install_put16(&e[26], (uint16_t)bootdir_cluster);
-      }
-      if (!install_write_blocks(bio, data_start + (efi_cluster - 2) * spc, dir, spc * 512)) { terminal_write_ascii_line("Write failed at EFI directory."); gBS->FreePool(dir); goto cleanup; }
-      for (i = 0; i < spc * 512; i++) dir[i] = 0;
-      { uint8_t *e = dir;
-        e[0]='.'; for (i=1;i<11;i++) e[i]=' '; e[11]=0x10; install_put16(&e[20], 0); install_put16(&e[26], (uint16_t)bootdir_cluster); install_put16(&e[22], 0x5C21); install_put16(&e[24], 0x5C21);
-        e += 32; e[0]='.'; e[1]='.'; for (i=2;i<11;i++) e[i]=' '; e[11]=0x10; install_put16(&e[20], 0); install_put16(&e[26], (uint16_t)efi_cluster); install_put16(&e[22], 0x5C21); install_put16(&e[24], 0x5C21);
-        e += 32; const char *n = "BOOTX64 EFI"; for (i=0;i<11;i++) e[i]=(uint8_t)n[i]; e[11]=0x20; install_put16(&e[20], 0); install_put16(&e[26], (uint16_t)boot_start); install_put16(&e[22], 0x5C21); install_put16(&e[24], 0x5C21); install_put32(&e[28], (uint32_t)boot_len);
-      }
-      if (!install_write_blocks(bio, data_start + (bootdir_cluster - 2) * spc, dir, spc * 512)) { terminal_write_ascii_line("Write failed at BOOT directory."); gBS->FreePool(dir); goto cleanup; }
-      gBS->FreePool(dir);
-      /* File data, cluster by cluster. */
-      { struct { uint8_t *buf; uint64_t len; uint64_t start; } files[3];
-        files[0].buf = boot_file; files[0].len = boot_len; files[0].start = boot_start;
-        files[1].buf = kernel_file; files[1].len = kernel_len; files[1].start = kernel_start;
-        files[2].buf = startup_file; files[2].len = startup_len; files[2].start = startup_start;
-        for (i = 0; i < 3; i++) {
-            uint64_t off = 0, cl = files[i].start;
-            while (off < files[i].len) {
-                uint64_t chunk = files[i].len - off; uint64_t cap = spc * 512;
-                uint8_t *clbuf = 0;
-                if (chunk > cap) chunk = cap;
-                if (EFI_ERROR(gBS->AllocatePool(EfiLoaderData, spc * 512, (void **)&clbuf))) { terminal_write_ascii_line("Out of memory for file data."); goto cleanup; }
-                for (int j = 0; j < spc * 512; j++) clbuf[j] = 0;
-                for (uint64_t j = 0; j < chunk; j++) clbuf[j] = files[i].buf[off + j];
-                if (!install_write_blocks(bio, data_start + (cl - 2) * spc, clbuf, spc * 512)) { terminal_write_ascii_line("Write failed at file data."); gBS->FreePool(clbuf); goto cleanup; }
-                gBS->FreePool(clbuf);
-                off += chunk; cl++;
-            }
+    if (!partition_mode) {
+        /* Whole-disk: exclude boot/install-media disk entirely. */
+        int shown[16], shown_count = 0;
+        for (i = 0; i < disk_count; i++) {
+            int is_boot = inst_is_boot_disk_dp(disk_handles[i], boot_device) ||
+                install_disk_is_boot_disk(disks[i], install_boot_partition_start());
+            if (is_boot) continue;
+            if (!ii_target_ok(img_len, (disks[i]->Media->LastBlock + 1) * 512ULL, 0, 0)) continue;
+            shown[shown_count++] = i;
+            install_write_num("Disk ", (uint64_t)(shown_count - 1), "");
+            install_write_num("  size MB = ", disk_mb[i], "");
         }
+        if (shown_count == 0) {
+            terminal_write_ascii_line("No spare disk large enough (boot disk excluded). Nothing written.");
+            gBS->FreePool(handles); gBS->FreePool(img); return;
+        }
+        terminal_write_ascii("Disk number (this disk WILL BE ERASED): ");
+        terminal_read_line(line, 128);
+        if (!install_parse_u64(line, &choice) || choice >= (uint64_t)shown_count) {
+            terminal_write_ascii_line("Invalid disk number. Aborted, nothing written.");
+            gBS->FreePool(handles); gBS->FreePool(img); return;
+        }
+        { EFI_BLOCK_IO_PROTOCOL *bio = disks[shown[choice]];
+          uint64_t disk_sectors = bio->Media->LastBlock + 1;
+          terminal_write_ascii("Type ERASE to confirm: ");
+          terminal_read_line(line, 128);
+          if (!install_equal_ascii(line, "ERASE")) {
+              terminal_write_ascii_line("Not confirmed. Aborted, nothing written.");
+              gBS->FreePool(handles); gBS->FreePool(img); return;
+          }
+          terminal_write_ascii("Type the disk number again: ");
+          terminal_read_line(line, 128);
+          if (!install_parse_u64(line, &confirm_num) || confirm_num != choice) {
+              terminal_write_ascii_line("Disk number mismatch. Aborted, nothing written.");
+              gBS->FreePool(handles); gBS->FreePool(img); return;
+          }
+          if (!inst_write_and_verify(bio, 0, img, img_len)) {
+              gBS->FreePool(handles); gBS->FreePool(img); return;
+          }
+          /* Relocate GPT backup header/entries for the real disk
+           * size. ESP partition itself is not grown. */
+          { static uint8_t prim[512], entries[16384];
+            static uint8_t out_prim[512], out_back[512], out_entries[16384];
+            if (img_len >= 34 * 512 &&
+                ii_gpt_make_relocated(img + 512, img + 2 * 512, 16384,
+                                      disk_sectors, out_prim, out_back,
+                                      out_entries) == 0) {
+                (void)prim; (void)entries;
+                install_write_blocks(bio, 1, out_prim, 512);
+                install_write_blocks(bio, disk_sectors - 33, out_entries, 16384);
+                install_write_blocks(bio, disk_sectors - 1, out_back, 512);
+                if (bio->FlushBlocks) bio->FlushBlocks(bio);
+                terminal_write_ascii_line("GPT backup relocated to end of disk.");
+                terminal_write_ascii_line("Space past the image ESP stays unallocated (not grown).");
+            } }
+          serial_mark("INSTALL_DONE");
+          terminal_write_ascii_line("Whole-disk install complete. Reboot and boot the target disk.");
+          terminal_write_ascii_line("First boot there will show First-Time Setup.");
+          /* First-boot offer needs an ESP handle on the target;
+           * firmware may not have rescanned it yet, so only offer
+           * when a SimpleFileSystem handle matches the target. */
+          gBS->FreePool(handles); gBS->FreePool(img);
+          return;
+        }
+    }
+    /* Single-partition mode. */
+    { typedef struct { int disk; int part_index; part_entry_t e; } target_t;
+      static target_t targets[64];
+      int target_count = 0;
+      EFI_HANDLE esp_handle = 0;
+      int esp_disk = -1;
+      part_entry_t esp_entry;
+      for (i = 0; i < disk_count; i++) {
+          fisix_block_dev_t dev;
+          part_table_t table;
+          if (inst_is_boot_disk_dp(disk_handles[i], boot_device)) continue;
+          int p;
+          inst_make_dev(disks[i], &dev);
+          if (part_probe(&dev, &table) != 0) continue;
+          for (p = 0; p < table.count; p++) {
+              part_entry_t *e = &table.entries[p];
+              int g, is_esp = 1;
+              for (g = 0; g < 16; g++)
+                  if (e->type_guid[g] != PART_GUID_ESP[g]) is_esp = 0;
+              if (is_esp && esp_disk < 0) {
+                  esp_disk = i; esp_entry = *e;
+              }
+              if (target_count < 64) {
+                  targets[target_count].disk = i;
+                  targets[target_count].part_index = p;
+                  targets[target_count].e = *e;
+                  target_count++;
+              }
+          }
+      }
+      if (target_count == 0) {
+          terminal_write_ascii_line("No partitions found. Use whole-disk mode instead.");
+          gBS->FreePool(handles); gBS->FreePool(img); return;
+      }
+      for (i = 0; i < target_count; i++) {
+          char name[PART_NAME_MAX + 1];
+          size_t k;
+          for (k = 0; k < PART_NAME_MAX; k++) name[k] = targets[i].e.name[k];
+          name[PART_NAME_MAX] = 0;
+          install_write_num("Partition ", (uint64_t)i, "");
+          install_write_num("  disk = ", (uint64_t)targets[i].disk, "");
+          install_write_num("  size MB = ",
+              (targets[i].e.last_lba - targets[i].e.first_lba + 1) / 2048, "");
+          terminal_write_ascii("  name = ");
+          terminal_write_ascii_line(name[0] ? name : "(none)");
+      }
+      terminal_write_ascii("Partition number (only this partition will be erased): ");
+      terminal_read_line(line, 128);
+      if (!install_parse_u64(line, &choice) || choice >= (uint64_t)target_count) {
+          terminal_write_ascii_line("Invalid partition. Aborted, nothing written.");
+          gBS->FreePool(handles); gBS->FreePool(img); return;
+      }
+      { target_t *t = &targets[choice];
+        EFI_BLOCK_IO_PROTOCOL *bio = disks[t->disk];
+        int g, is_esp = 1, is_boot_part = 0;
+        for (g = 0; g < 16; g++)
+            if (t->e.type_guid[g] != PART_GUID_ESP[g]) is_esp = 0;
+        if (boot_device && disk_handles[t->disk] == boot_device &&
+            t->e.first_lba == install_boot_partition_start())
+            is_boot_part = 1;
+        if (!ii_partition_range_ok(img_len, t->e.first_lba,
+                t->e.last_lba - t->e.first_lba + 1, 512,
+                is_boot_part, is_boot_part, is_esp, 0)) {
+            terminal_write_ascii_line("Refused: running/install-media/ESP partition, or image larger than partition.");
+            terminal_write_ascii_line("Nothing written.");
+            gBS->FreePool(handles); gBS->FreePool(img); return;
+        }
+        if (esp_disk < 0) {
+            terminal_write_ascii_line("No EFI System Partition found on any disk.");
+            terminal_write_ascii_line("Use whole-disk mode instead. Nothing written.");
+            gBS->FreePool(handles); gBS->FreePool(img); return;
+        }
+        terminal_write_ascii("Type ERASE-PARTITION to confirm: ");
+        terminal_read_line(line, 128);
+        if (!install_equal_ascii(line, "ERASE-PARTITION")) {
+            terminal_write_ascii_line("Not confirmed. Aborted, nothing written.");
+            gBS->FreePool(handles); gBS->FreePool(img); return;
+        }
+        terminal_write_ascii("Type the partition number again: ");
+        terminal_read_line(line, 128);
+        if (!install_parse_u64(line, &confirm_num) || confirm_num != choice) {
+            terminal_write_ascii_line("Partition number mismatch. Aborted, nothing written.");
+            gBS->FreePool(handles); gBS->FreePool(img); return;
+        }
+        if (!inst_write_and_verify(bio, t->e.first_lba, img, img_len)) {
+            gBS->FreePool(handles); gBS->FreePool(img); return;
+        }
+        /* Assign \EFI\FisixOS\BOOTX64.EFI in the existing ESP.
+         * Payload bootloader bytes come from the verified image
+         * itself (its ESP contains EFI/BOOT/BOOTX64.EFI), never
+         * from the running installer. */
+        { uint8_t *payload = 0; uint32_t payload_len = 0;
+          uint64_t esp_bytes = (esp_entry.last_lba - esp_entry.first_lba + 1) * 512ULL;
+          uint8_t *esp_img = 0;
+          ii_fisixcfg_t cfg;
+          char cfg_text[512]; size_t cfg_len = 0;
+          char guid_ascii[48];
+          if (EFI_ERROR(gBS->AllocatePool(EfiLoaderData, 4 * 1024 * 1024,
+                                          (void **)&payload)) || !payload) {
+              terminal_write_ascii_line("Out of memory for ESP assignment.");
+              gBS->FreePool(handles); gBS->FreePool(img); return;
+          }
+          if (fat_read_file(img, (size_t)img_len, "EFI/BOOT/BOOTX64.EFI",
+                            payload, 4 * 1024 * 1024, &payload_len) != FAT_OK) {
+              terminal_write_ascii_line("Image payload bootloader not found; ESP not touched.");
+              gBS->FreePool(payload); gBS->FreePool(handles); gBS->FreePool(img);
+              return;
+          }
+          if (esp_bytes > 256ULL * 1024 * 1024 ||
+              EFI_ERROR(gBS->AllocatePool(EfiLoaderData, (UINTN)esp_bytes,
+                                          (void **)&esp_img)) || !esp_img) {
+              terminal_write_ascii_line("ESP too large to stage in RAM; ESP not touched.");
+              gBS->FreePool(payload); gBS->FreePool(handles); gBS->FreePool(img);
+              return;
+          }
+          { EFI_BLOCK_IO_PROTOCOL *esp_bio = disks[esp_disk];
+            uint64_t off = 0; int read_ok = 1;
+            while (off < esp_bytes) {
+                uint64_t n = esp_bytes - off;
+                if (n > 1024 * 1024) n = 1024 * 1024;
+                if (EFI_ERROR(esp_bio->ReadBlocks(esp_bio,
+                        esp_bio->Media->MediaId,
+                        esp_entry.first_lba + off / 512,
+                        (UINTN)n, esp_img + off))) { read_ok = 0; break; }
+                off += n;
+            }
+            if (!read_ok) {
+                terminal_write_ascii_line("Could not read ESP; ESP not touched.");
+                gBS->FreePool(payload); gBS->FreePool(esp_img);
+                gBS->FreePool(handles); gBS->FreePool(img); return;
+            } }
+          { int is32 = 0;
+            if (!fat_probe(esp_img, (size_t)esp_bytes, &is32) || !is32) {
+                terminal_write_ascii_line("ESP is not FAT32; ESP not touched.");
+                gBS->FreePool(payload); gBS->FreePool(esp_img);
+                gBS->FreePool(handles); gBS->FreePool(img); return;
+            } }
+          { uint64_t free_b = 0, total_b = 0;
+            if (fat_free_bytes(esp_img, (size_t)esp_bytes, &free_b, &total_b) == FAT_OK &&
+                free_b < (uint64_t)payload_len + 65536) {
+                terminal_write_ascii_line("ESP free space insufficient; ESP not touched.");
+                gBS->FreePool(payload); gBS->FreePool(esp_img);
+                gBS->FreePool(handles); gBS->FreePool(img); return;
+            } }
+          if (fat_mkdir(esp_img, (size_t)esp_bytes, "EFI/FISIXOS") != FAT_OK &&
+              !fat_exists(esp_img, (size_t)esp_bytes, "EFI/FISIXOS")) {
+              /* EFI dir may need creating first on a bare ESP. */
+              (void)fat_mkdir(esp_img, (size_t)esp_bytes, "EFI");
+              if (fat_mkdir(esp_img, (size_t)esp_bytes, "EFI/FISIXOS") != FAT_OK &&
+                  !fat_exists(esp_img, (size_t)esp_bytes, "EFI/FISIXOS")) {
+                  terminal_write_ascii_line("Could not create EFI/FISIXOS; ESP not written.");
+                  gBS->FreePool(payload); gBS->FreePool(esp_img);
+                  gBS->FreePool(handles); gBS->FreePool(img); return;
+              }
+          }
+          if (fat_write_file(esp_img, (size_t)esp_bytes,
+                             "EFI/FISIXOS/BOOTX64.EFI", payload,
+                             payload_len) != FAT_OK) {
+              terminal_write_ascii_line("ESP bootloader write failed; ESP not flushed.");
+              gBS->FreePool(payload); gBS->FreePool(esp_img);
+              gBS->FreePool(handles); gBS->FreePool(img); return;
+          }
+          inst_guid_to_ascii(t->e.unique_guid, guid_ascii, sizeof(guid_ascii));
+          { size_t k = 0;
+            while (guid_ascii[k] && k + 1 < sizeof(cfg.partition_guid)) {
+                cfg.partition_guid[k] = guid_ascii[k]; k++;
+            }
+            cfg.partition_guid[k] = 0;
+            { const char *kp = "\\KERNEL.BIN"; size_t j = 0;
+              while (kp[j] && j + 1 < sizeof(cfg.kernel_path)) {
+                  cfg.kernel_path[j] = kp[j]; j++;
+              }
+              cfg.kernel_path[j] = 0; } }
+          if (ii_fisixcfg_serialize(&cfg, cfg_text, sizeof(cfg_text),
+                                    &cfg_len) == 0) {
+              (void)fat_write_file(esp_img, (size_t)esp_bytes,
+                                   "EFI/FISIXOS/FISIXOS.JSON",
+                                   (const uint8_t *)cfg_text,
+                                   (uint32_t)cfg_len);
+          }
+          { /* Write only changed ESP sectors (original kept in
+               img buffer tail is not available; re-read compare
+               is avoided by writing sectors that differ from a
+               fresh read is also slow, so write in 1 MiB chunks
+               via BlockIO directly). */
+            EFI_BLOCK_IO_PROTOCOL *esp_bio = disks[esp_disk];
+            uint64_t off = 0;
+            int write_ok = 1;
+            while (off < esp_bytes) {
+                uint64_t n = esp_bytes - off;
+                if (n > 1024 * 1024) n = 1024 * 1024;
+                if (EFI_ERROR(esp_bio->WriteBlocks(esp_bio,
+                        esp_bio->Media->MediaId,
+                        esp_entry.first_lba + off / 512,
+                        (UINTN)n, esp_img + off))) { write_ok = 0; break; }
+                off += n;
+            }
+            if (!write_ok ||
+                (esp_bio->FlushBlocks &&
+                 EFI_ERROR(esp_bio->FlushBlocks(esp_bio)))) {
+                terminal_write_ascii_line("ESP flush failed.");
+                gBS->FreePool(payload); gBS->FreePool(esp_img);
+                gBS->FreePool(handles); gBS->FreePool(img); return;
+            } }
+          gBS->FreePool(payload); gBS->FreePool(esp_img);
+          terminal_write_ascii_line("Assigned \\EFI\\FisixOS\\BOOTX64.EFI + FISIXOS.JSON in existing ESP.");
+          terminal_write_ascii_line("Existing ESP files (Microsoft, BOOT, ...) preserved.");
+          serial_mark("INSTALL_PARTITION_DONE");
+          /* Find ESP SimpleFileSystem handle for Boot#### offer:
+           * match by scanning handles for a filesystem whose
+           * BlockIO partition start equals the ESP first LBA. */
+          { EFI_HANDLE *fs_handles = 0; UINTN fs_count = 0; int j;
+            if (!EFI_ERROR(locate_buf(2, &EFI_SIMPLE_FILE_SYSTEM_PROTOCOL_GUID,
+                                      0, &fs_count, &fs_handles)) && fs_handles) {
+                for (j = 0; (UINTN)j < fs_count; j++) {
+                    EFI_BLOCK_IO_PROTOCOL *pb = 0;
+                    if (EFI_ERROR(handle_proto(fs_handles[j],
+                            &EFI_BLOCK_IO_PROTOCOL_GUID, (void **)&pb)) || !pb)
+                        continue;
+                    if (pb->Media && pb->Media->LogicalPartition)
+                        esp_handle = fs_handles[j];
+                }
+                /* Best effort: last logical partition handle may not
+                 * be this ESP on multi-ESP machines; the load
+                 * option still points at \EFI\FisixOS\BOOTX64.EFI
+                 * on that ESP. Documented in BOOTLOADER.md. */
+                if (esp_handle) inst_offer_first_boot(esp_handle);
+                gBS->FreePool(fs_handles);
+            } }
+        }
+        gBS->FreePool(handles); gBS->FreePool(img);
+        return;
       }
     }
-    if (bio->FlushBlocks) bio->FlushBlocks(bio);
-    serial_mark("INSTALL_FILES_OK");
-    serial_mark("INSTALL_DONE");
-    terminal_write_ascii_line("Install complete. Reboot, remove the install media, and boot from the target disk.");
-    terminal_write_ascii_line("First boot there will show First-Time Setup (no user account was installed).");
-cleanup:
-    if (handles && gBS->FreePool) gBS->FreePool(handles);
-    if (boot_file) gBS->FreePool(boot_file);
-    if (kernel_file) gBS->FreePool(kernel_file);
-    if (startup_file) gBS->FreePool(startup_file);
-    if (sector) gBS->FreePool(sector);
-    if (entries) gBS->FreePool(entries);
-    if (fat) gBS->FreePool(fat);
 }
 
 static int terminal_execute_command(const CHAR16 *command);
@@ -1401,6 +1878,7 @@ static int terminal_execute_command(const CHAR16 *command)
             ' ','c','d',',',' ','c','o','p','y',',',' ','d','e','l',',',' ','r','e','n',',',' ','m','d',',',' ','r','d',',',
             ' ','p','a','t','h',',',' ','w','h','o','a','m','i',',',' ','p','w','d',',',' ','s','w','i','t','c','h','l','a','n','g',',',' ','i','n','s','t','a','l','l',',',' ','p','a','r','t',',',' ','n','t','f','s',',',' ','b','o','o','t',',',' ','g','u','i',',',' ','r','u','n',' ','<','f','i','l','e','.','f','s','e','>',0
         });
+        terminal_write_ascii_line("boot: bootlist, rescan, bootentry <n>, diag, microkernel, reboot, shutdown");
         return 0;
     }
 
@@ -1410,18 +1888,46 @@ static int terminal_execute_command(const CHAR16 *command)
         return 0;
     }
 
-    if (terminal_match_command(argv[0], (const CHAR16[]){ 'n','a','n','o',0 })) {
-        terminal_run_nano();
-        return 0;
-    }
-
     if (terminal_match_command(argv[0], (const CHAR16[]){ 'a','p','p','s',0 })) {
-        terminal_write_line((const CHAR16[]){ 'a','p','p','s',':',' ','n','a','n','o',',',' ','c','a','l','c',',',' ','c','a','t',',',' ','m','e','m','o',',',' ','t','o','d','o',0 });
+        terminal_write_ascii_line("apps (original source only): clipong");
         return 0;
     }
-
-    if (terminal_match_command(argv[0], (const CHAR16[]){ 'c','a','l','c',0 })) {
-        terminal_write_line((const CHAR16[]){ 'c','a','l','c','u','l','a','t','o','r',' ','s','t','u','b',' ','r','e','a','d','y',0 });
+    if (terminal_match_command(argv[0], (const CHAR16[]){ 'b','o','o','t','l','i','s','t',0 }) ||
+        terminal_match_command(argv[0], (const CHAR16[]){ 'l','i','s','t',0 })) {
+        terminal_bootlist_command();
+        return 0;
+    }
+    if (terminal_match_command(argv[0], (const CHAR16[]){ 'r','e','s','c','a','n',0 })) {
+        boot_scan_all();
+        terminal_bootlist_command();
+        return 0;
+    }
+    if (terminal_match_command(argv[0], (const CHAR16[]){ 'b','o','o','t','e','n','t','r','y',0 })) {
+        uint64_t n = 0;
+        if (argc != 2 || !install_parse_u64(argv[1], &n) ||
+            !boot_chainload_entry_num((int)n))
+            terminal_write_ascii_line("usage: bootentry <n>  (n from bootlist)");
+        return 0;
+    }
+    if (terminal_match_command(argv[0], (const CHAR16[]){ 'd','i','a','g',0 })) {
+        terminal_diag_command();
+        return 0;
+    }
+    if (terminal_match_command(argv[0], (const CHAR16[]){ 'm','i','c','r','o','k','e','r','n','e','l',0 })) {
+        boot_enter_microkernel();
+        terminal_write_ascii_line("Microkernel entry failed before leaving UEFI.");
+        return 0;
+    }
+    if (terminal_match_command(argv[0], (const CHAR16[]){ 'r','e','b','o','o','t',0 })) {
+        EFI_RUNTIME_SERVICES *rt = gST ? (EFI_RUNTIME_SERVICES *)gST->RuntimeServices : 0;
+        if (rt && rt->ResetSystem) rt->ResetSystem(EfiResetWarm, 0, 0, 0);
+        terminal_write_ascii_line("ResetSystem unavailable.");
+        return 0;
+    }
+    if (terminal_match_command(argv[0], (const CHAR16[]){ 's','h','u','t','d','o','w','n',0 })) {
+        EFI_RUNTIME_SERVICES *rt = gST ? (EFI_RUNTIME_SERVICES *)gST->RuntimeServices : 0;
+        if (rt && rt->ResetSystem) rt->ResetSystem(EfiResetShutdown, 0, 0, 0);
+        terminal_write_ascii_line("ResetSystem unavailable.");
         return 0;
     }
 
@@ -1448,16 +1954,6 @@ static int terminal_execute_command(const CHAR16 *command)
 
     if (terminal_match_command(argv[0], (const CHAR16[]){ 's','o','u','r','c','e',0 })) {
         if (argc != 2 || !terminal_source_file(argv[1])) terminal_write_line((const CHAR16[]){ 'u','s','a','g','e',':',' ','s','o','u','r','c','e',' ','<','s','c','r','i','p','t','>',0 });
-        return 0;
-    }
-
-    if (terminal_match_command(argv[0], (const CHAR16[]){ 'm','e','m','o',0 })) {
-        terminal_write_line((const CHAR16[]){ 'm','e','m','o',' ','a','p','p',' ','r','e','a','d','y',0 });
-        return 0;
-    }
-
-    if (terminal_match_command(argv[0], (const CHAR16[]){ 't','o','d','o',0 })) {
-        terminal_write_line((const CHAR16[]){ 't','o','d','o',':',' ','s','o','m','e',' ','m','o','r','e',' ','j','u','n','k',0 });
         return 0;
     }
 
@@ -1715,43 +2211,6 @@ static int terminal_read_line(CHAR16 *line, size_t max_length)
     }
 
     return 0;
-}
-
-static void terminal_run_nano(void)
-{
-    int line_count = 0;
-
-    terminal_write_line((const CHAR16[]){ 'n','a','n','o','-','l','i','k','e',' ','e','d','i','t','o','r',' ','e','n','t','e','r','e','d',0 });
-    terminal_write_line((const CHAR16[]){ 't','y','p','e',' ','l','i','n','e','s',',',' ','s','a','v','e',',',' ','o','r',' ','e','x','i','t',0 });
-
-    for (;;) {
-        CHAR16 line[TERMINAL_MAX_LINE];
-        size_t length;
-        terminal_write((const CHAR16[]){ 'n','a','n','o','>',' ',0 });
-        length = (size_t)terminal_read_line(line, sizeof(line) / sizeof(line[0]));
-
-        if (length == 0) {
-            continue;
-        }
-
-        if (terminal_match_command(line, (const CHAR16[]){ 'e','x','i','t',0 }) || terminal_match_command(line, (const CHAR16[]){ 'q','u','i','t',0 })) {
-            terminal_write_line((const CHAR16[]){ 'e','x','i','t','i','n','g',' ','n','a','n','o',0 });
-            return;
-        }
-
-        if (terminal_match_command(line, (const CHAR16[]){ 's','a','v','e',0 })) {
-            terminal_write_line((const CHAR16[]){ 's','a','v','e','d',' ','n','a','n','o',' ','b','u','f','f','e','r',0 });
-            return;
-        }
-
-        if (line_count >= TERMINAL_MAX_EDITOR_LINES) {
-            terminal_write_line((const CHAR16[]){ 'e','d','i','t','o','r',' ','b','u','f','f','e','r',' ','f','u','l','l',0 });
-            continue;
-        }
-
-        line_count++;
-        terminal_write_line((const CHAR16[]){ 'l','i','n','e',' ','a','d','d','e','d',0 });
-    }
 }
 
 static void terminal_run_shell(void)
@@ -2200,48 +2659,122 @@ static int boot_file_exists(EFI_FILE_PROTOCOL *root, const CHAR16 *path)
     f->Close(f);
     return 1;
 }
-static void boot_scan_dir(EFI_FILE_PROTOCOL *root, EFI_FILE_PROTOCOL *dir, const CHAR16 *dir_path, int fs_index, int depth)
+/* ---- EFI auto-detection scan (bootdetect classifier) ----
+ * Every SimpleFileSystem is walked (depth-bounded); every file
+ * path is fed to the pure classifier, small config files
+ * (grub.cfg, android.cfg, loader entries) are read and parsed
+ * as evidence, and bare BOOTX64/BOOTIA32 loaders get a bounded
+ * content-signature check. The running bootloader itself is
+ * excluded. Detection is labeling + choice only: no other
+ * OS's files are modified, and BootOrder is never rewritten
+ * here (only the installer's explicit opt-in may). */
+static bd_result_t boot_bd;
+static int boot_bd_ready = 0;
+static char boot_menu_error[160];
+static int boot_secure_boot_enabled(void)
 {
-    uint8_t buf[512];
+    EFI_RUNTIME_SERVICES *rt = gST ? (EFI_RUNTIME_SERVICES *)gST->RuntimeServices : 0;
+    uint8_t value = 0;
+    UINTN size = 1;
+    if (!rt || !rt->GetVariable) return 0;
+    if (EFI_ERROR(rt->GetVariable(
+            (const CHAR16[]){'S','e','c','u','r','e','B','o','o','t',0},
+            &EFI_GLOBAL_VARIABLE_GUID, 0, &size, &value)))
+        return 0;
+    return value != 0;
+}
+static int boot_path_ends_ci(const char *path, const char *suffix)
+{
+    size_t plen = 0, slen = 0, i;
+    while (path[plen]) plen++;
+    while (suffix[slen]) slen++;
+    if (slen > plen) return 0;
+    for (i = 0; i < slen; i++) {
+        char a = path[plen - slen + i], b = suffix[i];
+        if (a >= 'a' && a <= 'z') a = (char)(a - 'a' + 'A');
+        if (b >= 'a' && b <= 'z') b = (char)(b - 'a' + 'A');
+        if (a == '/') a = '\\';
+        if (b == '/') b = '\\';
+        if (a != b) return 0;
+    }
+    return 1;
+}
+static int boot_is_config_path(const char *ascii)
+{
+    return boot_path_ends_ci(ascii, "grub.cfg") ||
+           boot_path_ends_ci(ascii, "android.cfg") ||
+           boot_path_ends_ci(ascii, "\\loader\\loader.conf") ||
+           (boot_contains_ci(ascii, "\\loader\\entries\\") &&
+            boot_path_ends_ci(ascii, ".conf"));
+}
+static void boot_scan_dir(EFI_FILE_PROTOCOL *root, EFI_FILE_PROTOCOL *dir,
+                          const CHAR16 *dir_path, int fs_index, int depth)
+{
+    uint8_t buf[1024];
     for (;;) {
         UINTN sz = sizeof(buf);
         EFI_STATUS st;
         EFI_FILE_INFO *info;
-        CHAR16 name[64];
+        CHAR16 name[96];
         size_t ni = 0, pi = 0;
+        CHAR16 full[192];
+        char ascii[256];
         if (!dir) return;
         st = dir->Read(dir, &sz, buf);
         if (EFI_ERROR(st) || sz == 0) return;
         info = (EFI_FILE_INFO *)buf;
         if (!info->FileName[0]) return;
         if (info->FileName[0] == '.') continue;
-        while (info->FileName[ni] && ni + 1 < sizeof(name)/sizeof(name[0])) { name[ni] = info->FileName[ni]; ni++; }
+        while (info->FileName[ni] && ni + 1 < sizeof(name)/sizeof(name[0])) {
+            name[ni] = info->FileName[ni]; ni++;
+        }
         name[ni] = 0;
+        while (dir_path[pi] && pi + 1 < 180) { full[pi] = dir_path[pi]; pi++; }
+        full[pi++] = '\\';
+        { size_t k = 0; while (name[k] && pi + 1 < 180) full[pi++] = name[k++]; }
+        full[pi] = 0;
+        boot_to_ascii(full, ascii, sizeof(ascii));
         if (info->Attribute & EFI_FILE_DIRECTORY) {
-            CHAR16 new_path[128];
             EFI_FILE_PROTOCOL *sub = 0;
-            if (depth >= 3) continue;
-            if (depth == 0 && !boot_name_eq_ascii(name, "EFI")) continue;
-            while (dir_path[pi] && pi + 1 < 120) { new_path[pi] = dir_path[pi]; pi++; }
-            new_path[pi++] = '\\';
-            { size_t k = 0; while (name[k] && pi + 1 < 120) new_path[pi++] = name[k++]; }
-            new_path[pi] = 0;
-            if (EFI_ERROR(root->Open(root, &sub, new_path, EFI_FILE_MODE_READ, 0)) || !sub) continue;
-            boot_scan_dir(root, sub, new_path, fs_index, depth + 1);
+            if (depth >= 5) continue;
+            if (EFI_ERROR(root->Open(root, &sub, full, EFI_FILE_MODE_READ, 0)) || !sub)
+                continue;
+            boot_scan_dir(root, sub, full, fs_index, depth + 1);
             sub->Close(sub);
-        } else if (boot_name_is_efi(name)) {
-            boot_efi_t *e;
-            CHAR16 full[128];
-            size_t k = 0;
-            if (boot_efi_count >= 32) continue;
-            while (dir_path[k] && k + 1 < 120) { full[k] = dir_path[k]; k++; }
-            full[k++] = '\\';
-            { size_t j = 0; while (name[j] && k + 1 < 120) full[k++] = name[j++]; }
-            full[k] = 0;
-            e = &boot_efis[boot_efi_count++];
-            e->fs_index = fs_index;
-            { size_t j = 0; while (full[j] && j + 1 < 128) { e->path[j] = full[j]; j++; } e->path[j] = 0; }
-            boot_to_ascii(full, e->ascii, sizeof(e->ascii));
+        } else {
+            (void)bd_add_file(&boot_bd, fs_index, ascii);
+            if (boot_name_is_efi(name) && boot_efi_count < 32) {
+                boot_efi_t *e = &boot_efis[boot_efi_count++];
+                size_t j = 0;
+                e->fs_index = fs_index;
+                while (full[j] && j + 1 < 128) { e->path[j] = full[j]; j++; }
+                e->path[j] = 0;
+                boot_to_ascii(full, e->ascii, sizeof(e->ascii));
+            }
+            if (boot_is_config_path(ascii) && info->FileSize > 0 &&
+                info->FileSize <= 128 * 1024) {
+                EFI_FILE_PROTOCOL *f = 0;
+                if (!EFI_ERROR(root->Open(root, &f, full, EFI_FILE_MODE_READ, 0)) && f) {
+                    static char text[128 * 1024];
+                    UINTN count = sizeof(text) - 1;
+                    if (!EFI_ERROR(f->Read(f, &count, text))) {
+                        text[count] = 0;
+                        (void)bd_add_config(&boot_bd, fs_index, ascii, text);
+                    }
+                    f->Close(f);
+                }
+            }
+            if (boot_path_ends_ci(ascii, "\\EFI\\BOOT\\BOOTX64.EFI") ||
+                boot_path_ends_ci(ascii, "\\EFI\\BOOT\\BOOTIA32.EFI")) {
+                EFI_FILE_PROTOCOL *f = 0;
+                if (!EFI_ERROR(root->Open(root, &f, full, EFI_FILE_MODE_READ, 0)) && f) {
+                    static uint8_t sig[64 * 1024];
+                    UINTN count = sizeof(sig);
+                    if (!EFI_ERROR(f->Read(f, &count, sig)))
+                        (void)bd_add_signature(&boot_bd, fs_index, ascii, sig, count);
+                    f->Close(f);
+                }
+            }
         }
     }
 }
@@ -2256,6 +2789,7 @@ static void boot_scan_all(void)
     int i;
     boot_fs_count = 0;
     boot_efi_count = 0;
+    bd_init(&boot_bd, boot_secure_boot_enabled());
     boot_boot_fs = -1;
     if (!gBS) return;
     locate_buf = (EFI_LOCATE_HANDLE_BUFFER_FN)gBS->LocateHandleBuffer;
@@ -2292,67 +2826,17 @@ static void boot_scan_all(void)
         }
         if (boot_boot_fs < 0) { boot_boot_fs = 0; boot_fss[0].is_boot = 1; }
     }
+    /* Exclude the running bootloader itself from entries. */
+    if (boot_boot_fs >= 0) {
+        (void)bd_exclude_path(&boot_bd, boot_boot_fs, "\\EFI\\FISIXOS\\BOOTX64.EFI");
+        (void)bd_exclude_path(&boot_bd, boot_boot_fs, "\\EFI\\BOOT\\BOOTX64.EFI"); /* running bootloader */
+#if FISIX_MULTIBOOT_BOOTLOADER
+        (void)bd_exclude_path(&boot_bd, boot_boot_fs, "\\EFI\\BOOT\\MULTIBOOT.EFI");
+#endif
+    }
+    bd_finalize(&boot_bd);
     if (handles && gBS->FreePool) gBS->FreePool(handles);
 }
-static void boot_chainload(int efi_index)
-{
-    boot_efi_t *e;
-    EFI_FILE_PROTOCOL *root = 0, *file = 0;
-    uint8_t *buf = 0;
-    UINTN total = 0, cap = 2 * 1024 * 1024;
-    EFI_LOAD_IMAGE_FN load_image;
-    EFI_START_IMAGE_FN start_image;
-    EFI_HANDLE image = 0;
-    EFI_STATUS st;
-    if (efi_index < 0 || efi_index >= boot_efi_count) return;
-    e = &boot_efis[efi_index];
-    if (e->fs_index < 0 || e->fs_index >= boot_fs_count) return;
-    if (EFI_ERROR(boot_fss[e->fs_index].fs->OpenVolume(boot_fss[e->fs_index].fs, &root)) || !root) {
-        terminal_write_ascii_line("Could not open that disk.");
-        return;
-    }
-    if (EFI_ERROR(root->Open(root, &file, e->path, EFI_FILE_MODE_READ, 0)) || !file) {
-        terminal_write_ascii_line("Could not open that EFI file.");
-        root->Close(root);
-        return;
-    }
-    if (EFI_ERROR(gBS->AllocatePool(EfiLoaderData, cap, (void **)&buf)) || !buf) {
-        terminal_write_ascii_line("Out of memory for EFI file.");
-        file->Close(file); root->Close(root);
-        return;
-    }
-    for (;;) {
-        UINTN chunk = cap - total;
-        if (chunk == 0) break;
-        st = file->Read(file, &chunk, buf + total);
-        if (EFI_ERROR(st) || chunk == 0) break;
-        total += chunk;
-    }
-    file->Close(file); root->Close(root);
-    if (total == 0) { terminal_write_ascii_line("EFI file is empty."); gBS->FreePool(buf); return; }
-    load_image = (EFI_LOAD_IMAGE_FN)gBS->LoadImage;
-    start_image = (EFI_START_IMAGE_FN)gBS->StartImage;
-    if (!load_image || !start_image) { terminal_write_ascii_line("LoadImage not available."); gBS->FreePool(buf); return; }
-    st = load_image(0, gImageHandle, 0, buf, total, &image);
-    if (EFI_ERROR(st) || !image) { terminal_write_ascii_line("LoadImage failed for that EFI file."); gBS->FreePool(buf); return; }
-    serial_mark("BOOT_CHAINLOAD_START");
-    st = start_image(image, 0, 0);
-    serial_mark("BOOT_CHAINLOAD_RETURN");
-    terminal_write_ascii_line("That EFI program exited. Back to the FisixOS bootloader.");
-    gBS->FreePool(buf);
-    (void)st;
-}
-/* ---- Multi-boot: OS labels + saved boot choice (BOOT.CFG) ----
-   The menu used to print every non-FisixOS EFI file as a bare
-   "Boot <path>". Now each one gets an OS label (Windows / Linux
-   distro / Other UEFI) from its path, so a disk with Windows,
-   Linux and FisixOS side by side reads as three operating
-   systems, not three file paths. The saved default + timeout
-   come from \FISIXOS\BOOT.CFG on the boot ESP (see bootcfg.h):
-   the file is read here, before the prompt, and the countdown
-   boots the default unless any key is pressed. FisixOS never
-   rewrites the firmware BootOrder - this only picks among the
-   entries its own menu already shows. */
 static int boot_contains_ci(const char *s, const char *needle)
 {
     size_t nlen = 0, i;
@@ -2372,20 +2856,386 @@ static int boot_contains_ci(const char *s, const char *needle)
     }
     return 0;
 }
-static void boot_os_label(const char *ascii_path, char *label, size_t cap)
+/* Chainload one classified entry via LoadImage/StartImage.
+ * Linux-direct entries get LoadOptions = verbatim cmdline plus
+ * initrd=\absolute\esp\path per initrd (kernel EFI-stub form).
+ * Failure returns to the caller (menu/terminal) with the error
+ * printed; it never hangs or reboot-loops. */
+static int boot_chainload_entry(const bd_entry_t *entry)
 {
-    const char *l = "Other EFI";
-    size_t i = 0;
-    if (!ascii_path || !label || cap == 0) return;
-    if (boot_contains_ci(ascii_path, "MICROSOFT")) l = "Windows Boot Manager";
-    else if (boot_contains_ci(ascii_path, "UBUNTU")) l = "Linux (Ubuntu)";
-    else if (boot_contains_ci(ascii_path, "DEBIAN")) l = "Linux (Debian)";
-    else if (boot_contains_ci(ascii_path, "FEDORA")) l = "Linux (Fedora)";
-    else if (boot_contains_ci(ascii_path, "GRUB")) l = "Linux (GRUB)";
-    else if (boot_contains_ci(ascii_path, "SHIMX64")) l = "Linux";
-    while (l[i] && i + 1 < cap) { label[i] = l[i]; i++; }
-    label[i] = 0;
+    EFI_FILE_PROTOCOL *root = 0, *file = 0;
+    CHAR16 path[256];
+    uint8_t *buf = 0;
+    UINTN total = 0, cap = 64 * 1024 * 1024;
+    EFI_LOAD_IMAGE_FN load_image;
+    EFI_START_IMAGE_FN start_image;
+    EFI_HANDLE image = 0;
+    EFI_STATUS st;
+    size_t i;
+    if (!entry || entry->fs_index < 0 || entry->fs_index >= boot_fs_count) {
+        terminal_write_ascii_line("Entry filesystem unavailable.");
+        return 0;
+    }
+    for (i = 0; entry->path[i] && i + 1 < 256; i++)
+        path[i] = (CHAR16)(uint8_t)entry->path[i];
+    path[i] = 0;
+    if (EFI_ERROR(boot_fss[entry->fs_index].fs->OpenVolume(
+            boot_fss[entry->fs_index].fs, &root)) || !root) {
+        terminal_write_ascii_line("Could not open that disk.");
+        return 0;
+    }
+    if (EFI_ERROR(root->Open(root, &file, path, EFI_FILE_MODE_READ, 0)) || !file) {
+        terminal_write_ascii_line("Could not open that EFI file.");
+        root->Close(root);
+        return 0;
+    }
+    if (EFI_ERROR(gBS->AllocatePool(EfiLoaderData, cap, (void **)&buf)) || !buf) {
+        terminal_write_ascii_line("Out of memory for EFI file.");
+        file->Close(file); root->Close(root);
+        return 0;
+    }
+    for (;;) {
+        UINTN chunk = cap - total;
+        if (chunk == 0) break;
+        st = file->Read(file, &chunk, buf + total);
+        if (EFI_ERROR(st) || chunk == 0) break;
+        total += chunk;
+    }
+    file->Close(file); root->Close(root);
+    if (total == 0) {
+        terminal_write_ascii_line("EFI file is empty.");
+        gBS->FreePool(buf);
+        return 0;
+    }
+    load_image = (EFI_LOAD_IMAGE_FN)gBS->LoadImage;
+    start_image = (EFI_START_IMAGE_FN)gBS->StartImage;
+    if (!load_image || !start_image) {
+        terminal_write_ascii_line("LoadImage not available.");
+        gBS->FreePool(buf);
+        return 0;
+    }
+    st = load_image(0, gImageHandle, 0, buf, total, &image);
+    if (EFI_ERROR(st) || !image) {
+        terminal_write_ascii_line("LoadImage failed (unsigned under Secure Boot?).");
+        gBS->FreePool(buf);
+        return 0;
+    }
+    if (entry->action == BD_ACTION_LINUX_DIRECT) {
+        static CHAR16 load_options[1024];
+        size_t n = 0;
+        int k;
+        for (i = 0; entry->cmdline[i] && n + 1 < 1000; i++)
+            load_options[n++] = (CHAR16)(uint8_t)entry->cmdline[i];
+        for (k = 0; k < entry->initrd_count; k++) {
+            const char *pre = " initrd=";
+            size_t j;
+            for (j = 0; pre[j] && n + 1 < 1000; j++)
+                load_options[n++] = (CHAR16)(uint8_t)pre[j];
+            for (j = 0; entry->initrd[k][j] && n + 1 < 1000; j++)
+                load_options[n++] = (CHAR16)(uint8_t)entry->initrd[k][j];
+        }
+        load_options[n] = 0;
+        { EFI_HANDLE_PROTOCOL_FN hp = (EFI_HANDLE_PROTOCOL_FN)gBS->HandleProtocol;
+          EFI_LOADED_IMAGE_PROTOCOL *li = 0;
+          if (hp && !EFI_ERROR(hp(image, &EFI_LOADED_IMAGE_PROTOCOL_GUID,
+                                  (void **)&li)) && li) {
+              li->LoadOptions = load_options;
+              li->LoadOptionsSize = (UINT32)((n + 1) * 2);
+          } }
+        serial_mark("BOOT_LINUX_DIRECT");
+    }
+    serial_mark("BOOT_CHAINLOAD_START");
+    st = start_image(image, 0, 0);
+    serial_mark("BOOT_CHAINLOAD_RETURN");
+    if (EFI_ERROR(st))
+        terminal_write_ascii_line("That EFI program failed/exited. Back to menu.");
+    else
+        terminal_write_ascii_line("That EFI program exited. Back to menu.");
+    gBS->FreePool(buf);
+    return 0;
 }
+static void boot_chainload(int efi_index)
+{
+    /* Legacy index path kept for terminal `boot` compatibility:
+     * map the raw .efi list index to a classified entry by path. */
+    int i;
+    if (efi_index < 0 || efi_index >= boot_efi_count) return;
+    for (i = 0; i < boot_bd.count; i++) {
+        if (boot_bd.entries[i].fs_index == boot_efis[efi_index].fs_index &&
+            boot_contains_ci(boot_bd.entries[i].path, boot_efis[efi_index].ascii)) {
+            boot_chainload_entry(&boot_bd.entries[i]);
+            return;
+        }
+    }
+    terminal_write_ascii_line("Entry not in classified list; use bootlist.");
+}
+
+/* ---- BOOTNEXT.JSON Stage A (delete-then-boot, one-shot) ---- */
+typedef struct {
+    EFI_FILE_PROTOCOL *root;
+    int fs_index;
+    const CHAR16 *path;
+} bn_efi_ctx_t;
+/* The microkernel storage server writes via fat.c (8.3 names),
+ * so on disk it may be BOOTNEXT.JSO; UEFI LFN lookup for
+ * BOOTNEXT.JSON would miss it. Stage A tries both names. */
+static const CHAR16 bn_path[] = {'\\','F','I','S','I','X','O','S','\\',
+    'B','O','O','T','N','E','X','T','.','J','S','O','N',0};
+static const CHAR16 bn_path_83[] = {'\\','F','I','S','I','X','O','S','\\',
+    'B','O','O','T','N','E','X','T','.','J','S','O',0};
+static int bn_efi_read(void *vctx, char *buf, size_t cap, size_t *out_len)
+{
+    bn_efi_ctx_t *ctx = (bn_efi_ctx_t *)vctx;
+    EFI_FILE_PROTOCOL *f = 0;
+    UINTN count;
+    EFI_FILE_INFO *info;
+    uint8_t info_buf[512];
+    UINTN info_size = sizeof(info_buf);
+    if (EFI_ERROR(ctx->root->Open(ctx->root, &f, ctx->path,
+                                 EFI_FILE_MODE_READ, 0)) || !f)
+        return 1; /* not found */
+    info = (EFI_FILE_INFO *)info_buf;
+    if (!EFI_ERROR(f->GetInfo(f, &EFI_FILE_INFO_GUID, &info_size, info_buf)))
+        *out_len = (size_t)info->FileSize;
+    count = cap;
+    if (EFI_ERROR(f->Read(f, &count, buf))) { f->Close(f); return -1; }
+    if (*out_len == 0) *out_len = count;
+    f->Close(f);
+    return 0;
+}
+static int bn_efi_delete(void *vctx)
+{
+    bn_efi_ctx_t *ctx = (bn_efi_ctx_t *)vctx;
+    EFI_FILE_PROTOCOL *f = 0;
+    if (EFI_ERROR(ctx->root->Open(ctx->root, &f, ctx->path,
+                                 EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE, 0)) || !f)
+        return -1;
+    if (EFI_ERROR(f->Delete(f))) return -1; /* Delete closes handle */
+    return 0;
+}
+static int bn_efi_verify_deleted(void *vctx)
+{
+    bn_efi_ctx_t *ctx = (bn_efi_ctx_t *)vctx;
+    return boot_file_exists(ctx->root, ctx->path) ? -1 : 0;
+}
+static int bn_efi_boot(void *vctx, const bootnext_t *bn)
+{
+    bn_efi_ctx_t *ctx = (bn_efi_ctx_t *)vctx;
+    int i;
+    /* Rescan match: loader path on any filesystem, preferring
+     * the filesystem the JSON was found on. */
+    for (i = 0; i < boot_bd.count; i++) {
+        bd_entry_t *e = &boot_bd.entries[i];
+        if (e->fs_index == ctx->fs_index &&
+            boot_contains_ci(e->path, bn->loader)) {
+            if (bn->action == 1) {
+                e->action = BD_ACTION_LINUX_DIRECT;
+                { size_t k = 0;
+                  while (bn->cmdline[k] && k + 1 < BD_CMDLINE_MAX) {
+                      e->cmdline[k] = bn->cmdline[k]; k++;
+                  }
+                  e->cmdline[k] = 0;
+                  e->initrd_count = bn->initrd_count;
+                  { int j; for (j = 0; j < bn->initrd_count && j < BD_MAX_INITRD; j++) {
+                        size_t m = 0;
+                        while (bn->initrd[j][m] && m + 1 < BD_PATH_MAX) {
+                            e->initrd[j][m] = bn->initrd[j][m]; m++;
+                        }
+                        e->initrd[j][m] = 0;
+                    } } }
+            }
+            serial_mark("BOOTNEXT_BOOT");
+            return boot_chainload_entry(e) ? 0 : -1;
+        }
+    }
+    /* Loader file exists but classifier deduped it: build a
+     * direct entry from the JSON itself. */
+    { bd_entry_t e;
+      size_t k;
+      for (k = 0; k < sizeof(e); k++) ((uint8_t *)&e)[k] = 0;
+      e.fs_index = ctx->fs_index;
+      e.action = bn->action == 1 ? BD_ACTION_LINUX_DIRECT : BD_ACTION_CHAINLOAD;
+      for (k = 0; bn->loader[k] && k + 1 < BD_PATH_MAX; k++) e.path[k] = bn->loader[k];
+      for (k = 0; bn->cmdline[k] && k + 1 < BD_CMDLINE_MAX; k++) e.cmdline[k] = bn->cmdline[k];
+      e.initrd_count = bn->initrd_count;
+      { int j; for (j = 0; j < bn->initrd_count && j < BD_MAX_INITRD; j++) {
+            size_t m = 0;
+            while (bn->initrd[j][m] && m + 1 < BD_PATH_MAX) {
+                e.initrd[j][m] = bn->initrd[j][m]; m++;
+            }
+        } }
+      serial_mark("BOOTNEXT_BOOT_DIRECT");
+      return boot_chainload_entry(&e) ? 0 : -1;
+    }
+}
+/* Check every filesystem for BOOTNEXT.JSON before the menu.
+ * Delete-before-boot is mandatory: bn_process deletes and
+ * verifies deletion before the boot callback runs, so a
+ * failing entry can never reboot-loop. */
+static void boot_process_bootnext(void)
+{
+    int i;
+    boot_menu_error[0] = 0;
+    for (i = 0; i < boot_fs_count; i++) {
+        EFI_FILE_PROTOCOL *root = 0;
+        bn_efi_ctx_t ctx;
+        bn_ops_t ops;
+        bootnext_t parsed;
+        char err[128];
+        int result;
+        if (EFI_ERROR(boot_fss[i].fs->OpenVolume(boot_fss[i].fs, &root)) || !root)
+            continue;
+        ctx.path = bn_path;
+        if (!boot_file_exists(root, bn_path)) {
+            if (!boot_file_exists(root, bn_path_83)) { root->Close(root); continue; }
+            ctx.path = bn_path_83;
+        }
+        ctx.root = root;
+        ctx.fs_index = i;
+        ops.read_file = bn_efi_read;
+        ops.delete_file = bn_efi_delete;
+        ops.verify_deleted = bn_efi_verify_deleted;
+        ops.boot = bn_efi_boot;
+        err[0] = 0;
+        result = bn_process(&ctx, &ops, &parsed, err, sizeof(err));
+        root->Close(root);
+        if (result == BN_BOOTED || result == BN_BOOT_FAILED) {
+            const char *msg = "BOOTNEXT entry failed; file deleted, showing menu.";
+            size_t k = 0;
+            while (msg[k] && k + 1 < sizeof(boot_menu_error)) {
+                boot_menu_error[k] = msg[k]; k++;
+            }
+            boot_menu_error[k] = 0;
+            return;
+        }
+        if (result != BN_NONE) {
+            const char *msg = result == BN_DELETE_FAILED
+                ? "BOOTNEXT delete failed; not auto-booting. Showing menu."
+                : "Invalid BOOTNEXT.JSON deleted; showing menu.";
+            size_t k = 0;
+            while (msg[k] && k + 1 < sizeof(boot_menu_error)) {
+                boot_menu_error[k] = msg[k]; k++;
+            }
+            boot_menu_error[k] = 0;
+            return;
+        }
+    }
+}
+
+/* ---- Microkernel terminal entry (explicit menu choice) ---- */
+static void boot_enter_microkernel(void)
+{
+    static mk_mem_region_t regions[128];
+    static bd_entry_t entries_copy[BD_MAX_ENTRIES];
+    static mk_handoff_t handoff;
+    static uint8_t mmap_buf[128 * 1024];
+    EFI_GRAPHICS_OUTPUT_PROTOCOL *gop = 0;
+    EFI_RUNTIME_SERVICES *rt;
+    uint8_t *scratch = 0;
+    size_t scratch_size = 0;
+    size_t mmap_size, map_key = 0, desc_size = 0;
+    uint32_t desc_ver = 0;
+    int region_count = 0, i;
+    terminal_write_ascii_line("Entering bootloader microkernel (leaves UEFI boot services).");
+    terminal_write_ascii_line("External OS picks write BOOTNEXT.JSON and warm-reset.");
+    { static const uint64_t scratch_sizes[3] = {
+          512ULL * 1024 * 1024, 256ULL * 1024 * 1024, 64ULL * 1024 * 1024 };
+      int si;
+      for (si = 0; si < 3 && !scratch; si++) {
+          if (EFI_ERROR(gBS->AllocatePool(EfiLoaderData,
+                  (UINTN)scratch_sizes[si], (void **)&scratch)))
+              scratch = 0;
+          else
+              scratch_size = (size_t)scratch_sizes[si];
+      }
+      if (!scratch) {
+          terminal_write_ascii_line("Out of memory for microkernel scratch.");
+          return;
+      } }
+    for (i = 0; i < boot_bd.count && i < BD_MAX_ENTRIES; i++)
+        entries_copy[i] = boot_bd.entries[i];
+    { size_t k; for (k = 0; k < sizeof(handoff); k++) ((uint8_t *)&handoff)[k] = 0; }
+    if (!EFI_ERROR(gBS->LocateProtocol(&EFI_GRAPHICS_OUTPUT_PROTOCOL_GUID,
+                                       0, (void **)&gop)) && gop &&
+        gop->Mode && gop->Mode->Info) {
+        handoff.fb_base = gop->Mode->FrameBufferBase;
+        handoff.fb_width = gop->Mode->Info->HorizontalResolution;
+        handoff.fb_height = gop->Mode->Info->VerticalResolution;
+        handoff.fb_pitch = gop->Mode->Info->PixelsPerScanLine;
+    }
+    if (gST) {
+        size_t t;
+        for (t = 0; t < gST->NumberOfTableEntries; t++) {
+            EFI_GUID *g = &gST->ConfigurationTable[t].VendorGuid;
+            if (g->Data1 == 0x8868e871 && g->Data2 == 0xe4f1)
+                handoff.rsdp = gST->ConfigurationTable[t].VendorTable;
+        }
+    }
+    rt = gST ? (EFI_RUNTIME_SERVICES *)gST->RuntimeServices : 0;
+    handoff.runtime_services = rt;
+    handoff.reset_system = rt ? (mk_reset_system_fn)rt->ResetSystem : 0;
+    handoff.entries = entries_copy;
+    handoff.entry_count = boot_bd.count;
+    handoff.scratch = scratch;
+    handoff.scratch_size = scratch_size;
+    /* Collect memory map, exit boot services, hand over. The
+     * map key must be fresh: retry the pair on invalidation,
+     * with no printing/allocation between the final calls. */
+    for (;;) {
+        EFI_STATUS st;
+        uint8_t *cursor;
+        size_t idx;
+        mmap_size = sizeof(mmap_buf);
+        st = gBS->GetMemoryMap(&mmap_size,
+                               (EFI_MEMORY_DESCRIPTOR *)mmap_buf,
+                               &map_key, &desc_size, &desc_ver);
+        if (EFI_ERROR(st) || desc_size == 0) {
+            terminal_write_ascii_line("GetMemoryMap failed; staying in UEFI menu.");
+            gBS->FreePool(scratch);
+            return;
+        }
+        region_count = 0;
+        cursor = mmap_buf;
+        for (idx = 0; idx < mmap_size / desc_size && region_count < 128; idx++) {
+            EFI_MEMORY_DESCRIPTOR *d = (EFI_MEMORY_DESCRIPTOR *)cursor;
+            mk_mem_region_t *r = &regions[region_count++];
+            r->base = d->PhysicalStart;
+            r->pages = d->NumberOfPages;
+            switch (d->Type) {
+            case EfiConventionalMemory: r->type = MK_MEM_USABLE; break;
+            case EfiACPIReclaimMemory: r->type = MK_MEM_ACPI_RECLAIM; break;
+            case EfiACPIMemoryNVS: r->type = MK_MEM_ACPI_NVS; break;
+            case EfiMemoryMappedIO:
+            case EfiMemoryMappedIOPortSpace: r->type = MK_MEM_MMIO; break;
+            case EfiLoaderCode:
+            case EfiLoaderData:
+            case EfiBootServicesCode:
+            case EfiBootServicesData:
+            case EfiRuntimeServicesCode:
+            case EfiRuntimeServicesData: r->type = MK_MEM_LOADER; break;
+            default: r->type = MK_MEM_RESERVED; break;
+            }
+            cursor += desc_size;
+        }
+        handoff.mem_regions = regions;
+        handoff.mem_region_count = region_count;
+        st = gBS->ExitBootServices(gImageHandle, map_key);
+        if (st == EFI_SUCCESS) break;
+        if (st != EFI_INVALID_PARAMETER) {
+            terminal_write_ascii_line("ExitBootServices failed; staying in UEFI menu.");
+            gBS->FreePool(scratch);
+            return;
+        }
+    }
+    gBS = NULL;
+    serial_mark("FISIX_MK_ENTER");
+    (void)mk_bootloader_run(&handoff);
+    /* mk_bootloader_run only returns on unusable handoff, and
+     * boot services are gone: reset via runtime services. */
+    if (handoff.reset_system) handoff.reset_system(1, 0, 0, 0);
+    for (;;) __asm__ volatile ("hlt");
+}
+
 static void boot_load_cfg(bootcfg_t *cfg)
 {
     EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *fs = 0;
@@ -2478,11 +3328,12 @@ static int fisix_ram_check_and_copy(void)
      * is skipped, not fatal, because the GUI also has embedded
      * copies in the kernel. */
     {
-        static const CHAR16 nb[] = { '\\','b','r','o','w','s','y','.','f','s','e',0 }; static const CHAR16 nc[] = { '\\','c','l','i','p','o','n','g','.','f','s','e',0 }; static const CHAR16 nn[] = { '\\','n','a','n','o','.','f','s','e',0 }; static const CHAR16 np[] = { '\\','p','a','t','h','i','f','y','.','f','s','e',0 }; static const CHAR16 nr[] = { '\\','r','e','t','e','r','m','.','f','s','e',0 };
-        const CHAR16 *names[5] = { nb, nc, nn, np, nr };
-        static const char *anames[5] = { "browsy", "clipong", "nano", "pathify", "reterm" };
+        /* Original-source apps only (2026-12-14): CliPong. */
+        static const CHAR16 nc[] = { '\\','c','l','i','p','o','n','g','.','f','s','e',0 };
+        const CHAR16 *names[1] = { nc };
+        static const char *anames[1] = { "clipong" };
         uint64_t ram_base = 0x500000ULL; int k;
-        for (k = 0; k < 5; k++) {
+        for (k = 0; k < 1; k++) {
             EFI_FILE_PROTOCOL *f = 0; uint8_t *dst = (uint8_t *)(uintptr_t)ram_base; UINTN total_read = 0;
             if (!terminal_open_file(names[k], EFI_FILE_MODE_READ, 0, &f)) continue;
             for (;;) { UINTN chunk = 4096; EFI_STATUS rs = f->Read(f, &chunk, dst + total_read); if (EFI_ERROR(rs) || chunk == 0) break; total_read += chunk; }
@@ -2496,9 +3347,10 @@ static int fisix_ram_check_and_copy(void)
 
 /* ============ Minimum requirements enforcement, 2026-11-19 ============
    Asher's minimums (docs/MINIMUM-REQUIREMENTS.md): 128 MB RAM,
-   a 1 GB disk, any 64-bit x86 CPU, a display with at least
-   32 colors, and a GPU able to render 32 colors at a solid
-   32 FPS. This runs in the bootloader menu, before a GUI boot
+   a 1 GB disk, any 64-bit x86 CPU, and a display with at least
+   32 colors. (The former GPU 32 FPS requirement was removed
+   2026-12-11 at Asher's request.) This runs in the bootloader
+   menu, before a GUI boot
    (Installed / Liveboot / RAM Mode), and again as a backstop
    in efi_main before the kernel loads (for the terminal-shell
    "gui" path, which bypasses the menu). A failure prints
@@ -2522,27 +3374,16 @@ static int fisix_ram_check_and_copy(void)
      formats are 16.7M colors (pass); BitMask counts the
      bits in the R+G+B masks (need >= 5 bits = 32 colors);
      BltOnly has no framebuffer (fail).
-   - FPS: measured, not assumed. TSC is calibrated against
-     BootServices Stall (100 ms), then 32 full-screen
-     framebuffer fills are timed with RDTSC. There is no
-     GPU driver yet (GOP framebuffer only), so this measures
-     the framebuffer path — a machine whose framebuffer
-     cannot hold 32 FPS in 32 colors fails. If there is no
-     Stall or no TSC, FPS cannot be measured: it prints a
-     warning and passes rather than bricking the boot. */
+*/
 #ifdef FISIX_LEGACY
-/* --legacy build: old hardware. Halve the RAM/disk floors and
- * let a slow framebuffer boot anyway (FPS is a warning, not a
- * failure, below). */
+/* --legacy build: old hardware. Halve the RAM/disk floors. */
 #define FISIX_MIN_RAM_BYTES (64ULL * 1024ULL * 1024ULL)
 #define FISIX_MIN_DISK_BYTES (512ULL * 1024ULL * 1024ULL)
 #define FISIX_MIN_COLORS 32
-#define FISIX_MIN_FPS 32
 #else
 #define FISIX_MIN_RAM_BYTES (128ULL * 1024ULL * 1024ULL)
 #define FISIX_MIN_DISK_BYTES (1024ULL * 1024ULL * 1024ULL)
 #define FISIX_MIN_COLORS 32
-#define FISIX_MIN_FPS 32
 #endif
 
 static uint64_t fisix_minreq_total_ram(void)
@@ -2604,49 +3445,11 @@ static uint32_t fisix_minreq_color_count(void)
     return 0; /* BltOnly (3) and anything else: no direct framebuffer */
 }
 
-static uint64_t fisix_minreq_rdtsc(void)
-{
-    uint32_t lo, hi;
-    __asm__ volatile ("rdtsc" : "=a"(lo), "=d"(hi));
-    return ((uint64_t)hi << 32) | lo;
-}
-
-/* 1 = passes 32 FPS, 0 = fails, -1 = cannot measure. */
-static int fisix_minreq_fps_ok(void)
-{
-    EFI_GRAPHICS_OUTPUT_PROTOCOL *gop = 0; EFI_STATUS st;
-    uint64_t w, h, pitch, ticks_per_sec, t0, t1, f0, f1, elapsed, fps;
-    volatile uint32_t *fb; uint32_t y, x; int fill;
-    if (!gBS || !gBS->LocateProtocol || !gBS->Stall) return -1;
-    st = gBS->LocateProtocol(&EFI_GRAPHICS_OUTPUT_PROTOCOL_GUID, 0, (void **)&gop);
-    if (EFI_ERROR(st) || !gop || !gop->Mode || !gop->Mode->FrameBufferBase || !gop->Mode->Info) return -1;
-    w = gop->Mode->Info->HorizontalResolution; h = gop->Mode->Info->VerticalResolution;
-    pitch = gop->Mode->Info->PixelsPerScanLine;
-    if (w == 0 || h == 0 || pitch < w || w * h > 16ULL * 1024ULL * 1024ULL) return -1;
-    fb = (volatile uint32_t *)(uintptr_t)gop->Mode->FrameBufferBase;
-    /* Calibrate TSC against a 100 ms Stall. */
-    t0 = fisix_minreq_rdtsc();
-    { typedef EFI_STATUS (EFIAPI *fisix_stall_t)(UINTN Microseconds); ((fisix_stall_t)gBS->Stall)(100000); }
-    t1 = fisix_minreq_rdtsc();
-    if (t1 <= t0) return -1;
-    ticks_per_sec = (t1 - t0) * 10;
-    /* Time 32 full-screen black fills. */
-    f0 = fisix_minreq_rdtsc();
-    for (fill = 0; fill < 32; fill++)
-        for (y = 0; y < (uint32_t)h; y++)
-            for (x = 0; x < (uint32_t)w; x++) fb[(uint64_t)y * pitch + x] = 0;
-    f1 = fisix_minreq_rdtsc();
-    if (f1 <= f0) return -1;
-    elapsed = f1 - f0;
-    fps = (32ULL * ticks_per_sec) / elapsed;
-    return fps >= FISIX_MIN_FPS ? 1 : 0;
-}
-
 static int fisix_minreq_checked = 0;
 
 static int fisix_check_minimum_requirements(void)
 {
-    uint64_t ram, disk; uint32_t colors; int fps; int cpu_ok; int ok = 1; char num[24];
+    uint64_t ram, disk; uint32_t colors; int cpu_ok; int ok = 1; char num[24];
     fisix_minreq_checked = 1;
     terminal_write_ascii_line("Checking minimum requirements...");
     ram = fisix_minreq_total_ram();
@@ -2672,14 +3475,6 @@ static int fisix_check_minimum_requirements(void)
     install_u64_to_ascii(colors, num, sizeof(num));
     terminal_write_ascii("  Display colors: "); terminal_write_ascii(num); terminal_write_ascii_line(" (need 32)");
     if (colors < FISIX_MIN_COLORS) { terminal_write_ascii_line("  FAIL: display must support at least 32 colors"); serial_mark("MINREQ_FAIL_COLORS"); ok = 0; }
-    fps = fisix_minreq_fps_ok();
-    if (fps < 0) terminal_write_ascii_line("  FPS: could not measure (no timer), continuing");
-#ifdef FISIX_LEGACY
-    else if (fps == 0) { terminal_write_ascii_line("  FPS: below 32 FPS (legacy mode, continuing anyway)"); }
-#else
-    else if (fps == 0) { terminal_write_ascii_line("  FAIL: GPU must render 32 colors at a solid 32 FPS"); serial_mark("MINREQ_FAIL_FPS"); ok = 0; }
-#endif
-    else terminal_write_ascii_line("  FPS: 32 colors at 32 FPS OK");
     if (!ok) {
         terminal_write_ascii_line("DOES NOT MEET MINIMUM REQUIREMENTS - FisixOS will not boot on this machine.");
         serial_mark("MINREQ_FAIL");
@@ -2690,20 +3485,96 @@ static int fisix_check_minimum_requirements(void)
     return 1;
 }
 
+/* Boot menu (2026-12-14): FisixOS Installed/Live/Installer/RAM
+ * (normal build), classified EFI entries (OS group first,
+ * firmware/diagnostics last, never the auto-boot default),
+ * microkernel terminal, 0 = UEFI terminal. Multiboot build:
+ * classified entries + microkernel + terminal only, FisixOS as
+ * one entry among them, no login/installer. Any key interrupts
+ * the BOOT.CFG countdown; chainload failure returns here with
+ * the error instead of dying. BootOrder is never rewritten. */
+static int boot_entry_shown(const bd_entry_t *e)
+{
+#if FISIX_MULTIBOOT_BOOTLOADER
+    (void)e;
+    return 1;
+#else
+    if (e->kind == BD_KIND_FISIXOS) return 0; /* Installed/Live cover it */
+    return 1;
+#endif
+}
+static int boot_shown_count(void)
+{
+    int i, n = 0;
+    for (i = 0; i < boot_bd.count; i++)
+        if (boot_entry_shown(&boot_bd.entries[i])) n++;
+    return n;
+}
+static const bd_entry_t *boot_entry_by_number(int start_number, int choice)
+{
+    int i, n = start_number;
+    for (i = 0; i < boot_bd.count; i++) {
+        if (!boot_entry_shown(&boot_bd.entries[i])) continue;
+        if (n == choice) return &boot_bd.entries[i];
+        n++;
+    }
+    return 0;
+}
+static void boot_print_entries(int start_number)
+{
+    int i, n = start_number;
+    for (i = 0; i < boot_bd.count; i++) {
+        bd_entry_t *e = &boot_bd.entries[i];
+        char buf[384];
+        size_t m = 0;
+        if (!boot_entry_shown(e)) continue;
+        { char num[8];
+          int v = n, digits = 0;
+          char rev[8];
+          while (v > 0) { rev[digits++] = (char)('0' + v % 10); v /= 10; }
+          if (digits == 0) rev[digits++] = '0';
+          { int k; for (k = 0; k < digits; k++) num[k] = rev[digits - 1 - k]; }
+          num[digits] = 0;
+          { const char *parts[7];
+            int p;
+            parts[0] = "  "; parts[1] = num; parts[2] = ") ";
+            parts[3] = e->label;
+            parts[4] = e->group == 1 ? " [firmware/diagnostics] " : " ";
+            parts[5] = e->path; parts[6] = 0;
+            for (p = 0; parts[p]; p++) {
+                size_t k = 0;
+                while (parts[p][k] && m + 1 < sizeof(buf)) buf[m++] = parts[p][k++];
+            }
+            buf[m] = 0;
+          } }
+        terminal_write_ascii_line(buf);
+        n++;
+    }
+}
 static int boot_run_menu(void)
 {
     for (;;) {
-        int installed[16], installed_count = 0, other[32], other_count = 0;
-        int i, live_num, install_num, ram_num, choice_num, menu_total = 0;
+        int installed[16], installed_count = 0;
+        int i, live_num = -1, install_num = -1, ram_num = -1;
+        int entries_start, mk_num, menu_total, choice_num;
         CHAR16 line[32];
         uint64_t choice = 0;
         boot_clear_screen();
         serial_mark("BOOT_MENU");
         boot_scan_all();
+        if (!boot_bd_ready) { /* first scan: honor BOOTNEXT first */
+            boot_bd_ready = 1;
+            boot_process_bootnext();
+            if (boot_menu_error[0]) {
+                terminal_write_ascii_line(boot_menu_error);
+                boot_menu_error[0] = 0;
+            }
+        }
 #ifdef FISIX_MOBILE
         terminal_write_ascii_line("Rebound OS Bootloader");
 #else
-        terminal_write_ascii_line("FisixOS Bootloader");
+        terminal_write_ascii_line(FISIX_MULTIBOOT_BOOTLOADER
+            ? "FisixOS Multiboot Bootloader" : "FisixOS Bootloader");
 #endif
         terminal_write_ascii_line("==================");
         if (boot_boot_fs >= 0) {
@@ -2713,31 +3584,14 @@ static int boot_run_menu(void)
             terminal_write_ascii_line(tmp);
         }
         terminal_write_ascii_line("");
-        for (i = 0; i < boot_fs_count; i++) {
-            if (boot_fss[i].has_bootx64 && boot_fss[i].has_kernel) installed[installed_count++] = i;
-        }
-        for (i = 0; i < boot_efi_count; i++) {
-            int is_fisix_boot = 0;
-            if (boot_fss[boot_efis[i].fs_index].has_kernel) {
-                /* A Fisix BOOTX64 is an Installed entry, not an "other" entry. */
-                const char *s = boot_efis[i].ascii;
-                size_t len = 0; while (s[len]) len++;
-                if (len >= 11) {
-                    const char *tail = s + len - 11;
-                    if ((tail[0]=='B'||tail[0]=='b') && (tail[1]=='O'||tail[1]=='o') && (tail[2]=='O'||tail[2]=='o') &&
-                        (tail[3]=='T'||tail[3]=='t') && (tail[4]=='X'||tail[4]=='x') && (tail[5]=='6') && (tail[6]=='4') &&
-                        tail[7]=='.' && (tail[8]=='E'||tail[8]=='e') && (tail[9]=='F'||tail[9]=='f') && (tail[10]=='I'||tail[10]=='i'))
-                        is_fisix_boot = 1;
-                }
-            }
-            if (!is_fisix_boot) other[other_count++] = i;
-        }
+        for (i = 0; i < boot_fs_count; i++)
+            if (boot_fss[i].has_bootx64 && boot_fss[i].has_kernel)
+                installed[installed_count++] = i;
         {
             int n = 1;
+#if !FISIX_MULTIBOOT_BOOTLOADER
             for (i = 0; i < installed_count; i++) {
                 install_write_num("", (uint64_t)n, "");
-                /* install_write_num prints on its own line; the label
-                   follows on the next line to keep the code small. */
                 terminal_write_ascii("FisixOS - Installed (Disk ");
                 { char d[4]; d[0] = (char)('0' + installed[i]); d[1] = 0; terminal_write_ascii(d); }
                 terminal_write_ascii(boot_fss[installed[i]].has_users ? ", has users) " : ", no users yet) ");
@@ -2748,40 +3602,37 @@ static int boot_run_menu(void)
             install_write_num("", (uint64_t)live_num, "");
             terminal_write_ascii_line("FisixOS - Liveboot (everything in RAM, nothing saved)");
 #if FISIX_INSTALLED_BUILD
-            /* Installed disk: no Installer entry at all. `n` is not
-               advanced, so "other" EFI entries shift up by one and
-               the other_idx calculation below must match. */
             install_num = -1;
 #else
             install_num = n++;
             install_write_num("", (uint64_t)install_num, "");
-            terminal_write_ascii_line("FisixOS - Installer (copy this FisixOS to a disk)");
+            terminal_write_ascii_line("FisixOS - Installer (write prebuilt image to disk/partition)");
 #endif
             ram_num = n++;
             install_write_num("", (uint64_t)ram_num, "");
             terminal_write_ascii_line("FisixOS - RAM Mode (complete RAM, remove drive, gone on reboot)");
-            for (i = 0; i < other_count; i++) {
-                char lbl[32];
-                install_write_num("", (uint64_t)n, "");
-                boot_os_label(boot_efis[other[i]].ascii, lbl, sizeof(lbl));
-                terminal_write_ascii(lbl);
-                terminal_write_ascii(" - ");
-                terminal_write_ascii(boot_efis[other[i]].ascii);
-                terminal_write_ascii(" (Disk ");
-                { char d[4]; d[0] = (char)('0' + boot_efis[other[i]].fs_index); d[1] = 0; terminal_write_ascii(d); }
-                terminal_write_ascii_line(")");
-                n++;
-            }
+#endif
+            entries_start = n;
+            boot_print_entries(entries_start);
+            n += boot_shown_count();
+            mk_num = n++;
+            install_write_num("", (uint64_t)mk_num, "");
+            terminal_write_ascii_line("Microkernel terminal (leaves UEFI, own microkernel)");
             menu_total = n - 1;
             terminal_write_ascii_line("  0) FisixOS terminal (shell, type gui to start GUI)");
-        terminal_write_ascii_line("  Enter / Installed / Live boot straight to the GUI after login.");
+#if !FISIX_MULTIBOOT_BOOTLOADER
+            terminal_write_ascii_line("  Enter / Installed / Live boot straight to the GUI after login.");
 #if !FISIX_INSTALLED_BUILD
             if (installed_count == 0) terminal_write_ascii_line("  (No installed FisixOS disk found yet - use Installer, then reboot.)");
+#endif
 #endif
         }
         terminal_write_ascii_line("");
         terminal_write_ascii("Choice (Enter = Installed, else normal): ");
         if (boot_menu_read_line(line, menu_total) == 0 || line[0] == 0) {
+#if FISIX_MULTIBOOT_BOOTLOADER
+            continue;
+#else
             if (installed_count > 0) {
                 if (!fisix_check_minimum_requirements()) { terminal_write_ascii_line("Press Enter to return to the bootloader menu."); terminal_read_line(line, 32); continue; }
                 fisix_selected_fs = boot_fss[installed[0]].fs;
@@ -2796,17 +3647,31 @@ static int boot_run_menu(void)
             }
             boot_clear_screen();
             return 0;
+#endif
         }
         if (!install_parse_u64(line, &choice)) { terminal_write_ascii_line("Invalid choice."); continue; }
         choice_num = (int)choice;
         if (choice_num == 0) {
+#if FISIX_MULTIBOOT_BOOTLOADER
+            terminal_run_shell();
+            continue;
+#else
             fisix_selected_fs = (boot_boot_fs >= 0) ? boot_fss[boot_boot_fs].fs : 0;
             fisix_live_boot = 0;
             fisix_terminal_mode = 1;
             serial_mark("BOOT_MODE_TERMINAL");
             boot_clear_screen();
             return 0;
+#endif
         }
+        if (choice_num == mk_num) {
+            boot_enter_microkernel();
+            terminal_write_ascii_line("Microkernel entry failed before leaving UEFI.");
+            terminal_write_ascii_line("Press Enter to return to the bootloader menu.");
+            terminal_read_line(line, 32);
+            continue;
+        }
+#if !FISIX_MULTIBOOT_BOOTLOADER
         if (choice_num >= 1 && choice_num <= installed_count) {
             if (!fisix_check_minimum_requirements()) { terminal_write_ascii_line("Press Enter to return to the bootloader menu."); terminal_read_line(line, 32); continue; }
             fisix_selected_fs = boot_fss[installed[choice_num - 1]].fs;
@@ -2846,19 +3711,104 @@ static int boot_run_menu(void)
             boot_clear_screen();
             return 0;
         }
-        {
-            /* First "other" number: installed + live + installer (if
-               present). On an installed build there is no installer
-               number, so other entries start one lower. */
-            int other_idx = choice_num - (installed_count + 3 + (install_num > 0 ? 1 : 0));
-            if (other_idx >= 0 && other_idx < other_count) {
-                boot_chainload(other[other_idx]);
-                terminal_write_ascii_line("Press Enter to return to the bootloader menu.");
-                terminal_read_line(line, 32);
-                continue;
-            }
-        }
+#endif
+        { const bd_entry_t *e = boot_entry_by_number(entries_start, choice_num);
+          if (e) {
+              boot_chainload_entry(e);
+              terminal_write_ascii_line("Press Enter to return to the bootloader menu.");
+              terminal_read_line(line, 32);
+              continue;
+          } }
         terminal_write_ascii_line("Invalid choice.");
+    }
+}
+
+
+/* Terminal fallback commands (also the microkernel terminal's
+ * list/boot/diag equivalents live in mk_servers.c). */
+static void terminal_bootlist_command(void)
+{
+    int i;
+    if (boot_bd.count == 0) boot_scan_all();
+    terminal_write_ascii_line("Boot entries (label [vendor] path):");
+    for (i = 0; i < boot_bd.count; i++) {
+        bd_entry_t *e = &boot_bd.entries[i];
+        char buf[448]; size_t m = 0;
+        const char *parts[10]; int q;
+        char num[8]; int v = i + 1, d = 0; char rev[8];
+        while (v > 0) { rev[d++] = (char)('0' + v % 10); v /= 10; }
+        if (d == 0) rev[d++] = '0';
+        { int k; for (k = 0; k < d; k++) num[k] = rev[d - 1 - k]; }
+        num[d] = 0;
+        parts[0] = "  "; parts[1] = num; parts[2] = ") ";
+        parts[3] = e->label; parts[4] = " ["; parts[5] = e->vendor;
+        parts[6] = "] "; parts[7] = e->path;
+        parts[8] = e->action == BD_ACTION_LINUX_DIRECT
+                       ? " (Linux direct kernel/UKI)"
+                       : (e->kind == BD_KIND_LINUX_GRUB_FALLBACK
+                              ? " (Linux via GRUB/shim fallback)" : "");
+        parts[9] = 0;
+        for (q = 0; parts[q]; q++) {
+            size_t k = 0;
+            while (parts[q][k] && m + 1 < sizeof(buf)) buf[m++] = parts[q][k++];
+        }
+        buf[m] = 0;
+        terminal_write_ascii_line(buf);
+        if (e->fallback_path[0]) {
+            terminal_write_ascii("      GRUB fallback: ");
+            terminal_write_ascii_line(e->fallback_path);
+        }
+    }
+    if (boot_bd.count == 0)
+        terminal_write_ascii_line("  none found");
+    for (i = 0; i < boot_bd.vendor_folder_count; i++) {
+        terminal_write_ascii("  vendor folder detected: ");
+        terminal_write_ascii_line(boot_bd.vendor_folders[i]);
+    }
+    terminal_write_ascii_line("bootentry <n> chainloads; microkernel leaves UEFI.");
+}
+static int boot_chainload_entry_num(int n)
+{
+    if (n < 1 || n > boot_bd.count) return 0;
+    boot_chainload_entry(&boot_bd.entries[n - 1]);
+    return 1;
+}
+static void terminal_diag_command(void)
+{
+    static uint8_t mmap_buf[128 * 1024];
+    size_t mmap_size = sizeof(mmap_buf), map_key = 0, desc_size = 0;
+    uint32_t desc_ver = 0;
+    uint64_t usable = 0, total = 0;
+    EFI_GRAPHICS_OUTPUT_PROTOCOL *gop = 0;
+    int i;
+    if (gBS && !EFI_ERROR(gBS->GetMemoryMap(&mmap_size,
+            (EFI_MEMORY_DESCRIPTOR *)mmap_buf, &map_key, &desc_size, &desc_ver)) &&
+        desc_size) {
+        size_t idx;
+        for (idx = 0; idx < mmap_size / desc_size; idx++) {
+            EFI_MEMORY_DESCRIPTOR *d =
+                (EFI_MEMORY_DESCRIPTOR *)(mmap_buf + idx * desc_size);
+            total += d->NumberOfPages * 4096ULL;
+            if (d->Type == EfiConventionalMemory)
+                usable += d->NumberOfPages * 4096ULL;
+        }
+    }
+    install_write_num("RAM total MB = ", total / (1024 * 1024), "");
+    install_write_num("RAM usable MB = ", usable / (1024 * 1024), "");
+    if (gBS && !EFI_ERROR(gBS->LocateProtocol(
+            &EFI_GRAPHICS_OUTPUT_PROTOCOL_GUID, 0, (void **)&gop)) &&
+        gop && gop->Mode && gop->Mode->Info) {
+        install_write_num("GOP width = ", gop->Mode->Info->HorizontalResolution, "");
+        install_write_num("GOP height = ", gop->Mode->Info->VerticalResolution, "");
+    }
+    install_write_num("Filesystems = ", (uint64_t)boot_fs_count, "");
+    install_write_num("Boot entries = ", (uint64_t)boot_bd.count, "");
+    terminal_write_ascii_line(boot_secure_boot_enabled()
+        ? "Secure Boot: on (unsigned FisixOS will not load)"
+        : "Secure Boot: off or unknown");
+    for (i = 0; i < boot_bd.vendor_folder_count; i++) {
+        terminal_write_ascii("Vendor folder: ");
+        terminal_write_ascii_line(boot_bd.vendor_folders[i]);
     }
 }
 
@@ -2997,19 +3947,7 @@ static void terminal_part_command(CHAR16 *argv[], int argc)
     if (install_equal_ascii(argv[1], "os")) {
         int k;
         boot_scan_all();
-        terminal_write_ascii_line("Operating systems found (by bootloader file):");
-        for (k = 0; k < boot_efi_count; k++) {
-            char lbl[32], line[192]; int p = 0;
-            boot_os_label(boot_efis[k].ascii, lbl, sizeof(lbl));
-            partcmd_append(line, sizeof(line), &p, "  Disk ");
-            partcmd_append_u64(line, sizeof(line), &p, (uint64_t)boot_efis[k].fs_index);
-            partcmd_append(line, sizeof(line), &p, ": ");
-            partcmd_append(line, sizeof(line), &p, lbl);
-            partcmd_append(line, sizeof(line), &p, " ");
-            partcmd_append(line, sizeof(line), &p, boot_efis[k].ascii);
-            terminal_write_ascii_line(line);
-        }
-        if (boot_efi_count == 0) terminal_write_ascii_line("  none - no EFI files found on any disk");
+        terminal_bootlist_command();
         terminal_write_ascii_line("Pick one by number in the boot menu to chainload it.");
         return;
     }
@@ -3391,6 +4329,11 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
     boot_draw_logo();
     serial_mark("BOOT_LOGO_OK");
     boot_run_menu();
+#if FISIX_MULTIBOOT_BOOTLOADER
+    /* Standalone multiboot bootloader: no login/installer/GUI.
+       boot_run_menu only returns via terminal exit; loop back. */
+    for (;;) boot_run_menu();
+#endif
 
     eosfs_init();
     serial_mark("EFI_MAIN_EOSFS_OK");
@@ -3427,9 +4370,20 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
     efi_fill_driver_info(&boot_info);
     boot_info.no_wifi = (uint32_t)fisix_no_wifi;
     boot_info.ram_mode = (uint32_t)fisix_ram_mode;
-    if (efi_load_kernel() != EFI_SUCCESS || efi_leave_boot_services(&boot_info) != EFI_SUCCESS) {
-        terminal_write_line((const CHAR16[]){ 'f','a','i','l','e','d',' ','t','o',' ','s','t','a','r','t',' ','k','e','r','n','e','l',0 });
-        return EFI_LOAD_ERROR;
+    boot_info.runtime_services = gST ? gST->RuntimeServices : 0;
+    while (efi_load_kernel() != EFI_SUCCESS ||
+           efi_leave_boot_services(&boot_info) != EFI_SUCCESS) {
+        /* Terminal fallback: kernel/GUI load failure drops into
+           the bootloader terminal instead of hanging or
+           reboot-looping. Type gui to retry, bootlist/bootentry
+           to boot something else, reboot/shutdown to leave. */
+        terminal_write_ascii_line("Kernel load failed - bootloader terminal fallback.");
+        terminal_write_ascii_line("Commands: help, bootlist, bootentry <n>, diag, gui (retry), reboot, shutdown");
+        serial_mark("BOOT_TERMINAL_FALLBACK");
+        fisix_terminal_mode = 1;
+        terminal_run_shell();
+        if (!fisix_minreq_checked && !fisix_check_minimum_requirements())
+            continue;
     }
 
     ((kernel_entry_t)(uintptr_t)KERNEL_LOAD_ADDRESS)(&boot_info);

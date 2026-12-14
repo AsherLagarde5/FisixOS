@@ -261,26 +261,19 @@ void lvgl_win8_init(void)
         { "Terminal", "TERMINAL",   0x0078D7 },
         { "Files",    "FILES",      0x107C10 },
         { "NTFS",     "NTFS",       0x0078D7 },
-        { "Nano",     "NANO",       0x5C2D91 },
         { "Calc",     "CALCULATOR", 0xD83B01 },
         { "Games",    "GAMES",      0x008272 },
         { "Gaming",   "GAMING",     0x5C2D91 },
         { "Pong",     "PONG",       0x038387 },
         { "Mines",    "MINESWEEPER",0xCA5010 },
         { "Snake",    "SNAKE",      0x107C10 },
-        { "Browsy",   "BROWSY",     0x0078D7 },
-        { "ReTerm",   "RETERM",     0x5C2D91 },
-        { "Pathify",  "PATHIFY",    0xD83B01 },
         { "Settings", "SETTINGS",   0x69797E },
         { "Power",    "SHUTDOWN",   0xE81123 },
     };
-    /* Page 1 extras. XCALC is a Debian GUI app, bridged natively
-     * (deb_gui.c): xcalc from Debian x11-apps 7.7+9. No icon file
-     * for it yet; the card renders without one, like any
-     * icon-less app. */
+    /* Page 1 extras. Original-source apps only (2026-12-14):
+     * Browsy/ReTerm/Pathify/Nano/XCalc tiles removed. */
     static const struct { const char *display; const char *app; uint32_t color; } more[] = {
         { "Clipong", "CLIPONG", 0x008272 },
-        { "XCalc",   "XCALC",   0xD83B01 },
         { "Notepad", "NOTEPAD", 0x5C2D91 },
         { "Clock",   "CLOCK",   0x038387 },
         { "MS-DOS",  "MS-DOS",  0x107C10 },
@@ -290,8 +283,7 @@ void lvgl_win8_init(void)
     static const struct { const char *app; uint32_t color; } dock_apps[] = {
         { "TERMINAL", 0x0078D7 },
         { "FILES",    0x107C10 },
-        { "BROWSY",   0x0078D7 },
-        { "NANO",     0x5C2D91 },
+        { "CLIPONG",  0x008272 },
         { "CALCULATOR", 0xD83B01 },
         { "SETTINGS", 0x69797E },
         { "SHUTDOWN", 0xE81123 },

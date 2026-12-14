@@ -24,6 +24,7 @@
 #include "lvgl_win8.h"
 #include "lvgl_rebound.h"
 #include "lvgl_gaming.h"
+#include "os_install.h"
 static void gui_run_fse(const char *name);
 
 static uint32_t *gui_fb = 0;
@@ -271,47 +272,36 @@ static void gui_text(int x, int y, const char *s, uint32_t fg, uint32_t bg)
 }
 static int gui_strlen(const char *s) { int n = 0; while (s && s[n]) n++; return n; }
 
-/* App catalog: 55 apps. First 15 are desktop icons.
- * 2026-10-29, Derek's de-bloat: PATHIFY and Z removed from the
- * starting catalog (their source/.fse files are NOT deleted here,
- * they just no longer appear at startup). The rest are in ALL APPS.
- * Most are stubs in v2: opening one shows a window saying what
- * it will do, instead of pretending it is finished. Real in v2:
- * TERMINAL, FILES, NANO, CALCULATOR, NOTEPAD, PAINT, JPEG VIEWER,
- * SETTINGS, CLOCK, ALL APPS. The 5 tools also exist as real
- * .fse programs in OSC/builtin-tools/compiled/ (run them from
- * the loader terminal); in the kernel GUI they open a window
- * that names the .fse file, because the GUI cannot run .fse
- * programs yet. */
-static const char *gui_apps[55] = {
-    "TERMINAL","FILES","NANO","CALCULATOR","NOTEPAD","PAINT","JPEG VIEWER","SETTINGS","CLOCK","ALL APPS","BROWSER","MUSIC",
-    "BROWSY","RETERM","CLIPONG",
-    "VIDEO","PHOTOS","MAIL","CHAT","MAPS","STORE","GAMES","CHESS","MINES","SNAKE","TETRIS","WEATHER","NEWS","SPORTS","FINANCE",
-    "EDITOR","SPREADSHEET","SLIDES","DRAW","CODE","SHELL","DISKS","NETWORK","BLUETOOTH","WIFI","PRINTER","SCANNER","CAMERA",
-    "RECORDER","RADIO","PODCAST","RAINBOW","DICTIONARY","TRANSLATE","NOTES","TASKS","CALENDAR","CONTACTS","BACKUP","UPDATE"
+/* App catalog (2026-12-14, Asher: "remove any app that's not
+ * from the original sources"): only FisixOS-native apps whose
+ * running code is the original implementation in this file,
+ * plus CliPong (Rust port of the original builtin-tools
+ * source). Removed: Browsy/Pathify/ReTerm/Z/Nano GUI+.fse
+ * lookalikes (original trees stay in OSC/builtin-tools/) and
+ * every stub catalog entry (VIDEO, MAIL, CHESS, ...). */
+#define GUI_APP_COUNT 14
+#define GUI_DESKTOP_COUNT 12
+static const char *gui_apps[GUI_APP_COUNT] = {
+    "TERMINAL","FILES","CALCULATOR","NOTEPAD","PAINT","JPEG VIEWER",
+    "SETTINGS","CLOCK","ALL APPS","GAMES","MINES","SNAKE","RAINBOW","CLIPONG"
 };
 static const char *gui_app_desc(const char *name)
 {
     if (!gui_strlen(name)) return "";
-    if (name[0]=='B' && name[1]=='R' && name[2]=='O' && name[3]=='W' && name[4]=='S' && name[5]=='Y' && name[6]==0) return "BROWSY - BUILTIN - RUN BROWSY.FSE";
-    if (name[0]=='B' && name[1]=='R' && name[2]=='O' && name[3]=='W' && name[4]=='S' && name[5]=='E' && name[6]=='R' && name[7]==0) return "BROWSER - RUN BROWSY.FSE";
-    if (name[0]=='R' && name[1]=='E' && name[2]=='T') return "RETERM - BUILTIN - RUN RETERM.FSE";
     if (name[0]=='C' && name[1]=='L' && name[2]=='I' && name[3]=='P') return "CLIPONG - BUILTIN - RUN CLIPONG.FSE";
     if (name[0]=='T' && name[1]=='E') return "GUI TERMINAL - TYPE HELP";
     if (name[0]=='F' && name[1]=='I') return "FILES - OPEN TERMINAL - DIR";
-    if (name[0]=='N' && name[1]=='A') return "NANO - SEE NANO.FSE";
     if (name[0]=='C' && name[1]=='A') return "CALCULATOR - TYPE 2+3";
     if (name[0]=='N' && name[1]=='O') return "NOTEPAD - TYPE TEXT";
     if (name[0]=='P' && name[1]=='A') return "PAINT - CLICK AND DRAG";
     if (name[0]=='J') return "JPEG VIEWER - DCT DECODE";
     if (name[0]=='S' && name[1]=='E') return "SETTINGS - ARROWS + ENTER";
     if (name[0]=='C' && name[1]=='L') return "CLOCK - GUI TICKS ONLY";
-    if (name[0]=='M' && name[1]=='U') return "MUSIC - PC SPEAKER BEEP";
     if (name[0]=='R' && name[1]=='A' && name[2]=='I') return "RAINBOW - FOR MY SISTER";
     if (name[0]=='G' && name[1]=='A') return "GAMES - PONG MINES SNAKE";
     if (name[0]=='M' && name[1]=='I') return "MINESWEEPER - CLICK A CELL";
     if (name[0]=='S' && name[1]=='N') return "SNAKE - ARROWS TO MOVE";
-    if (name[0]=='A' && name[1]=='L') return "ALL APPS - 55 APPS";
+    if (name[0]=='A' && name[1]=='L') return "ALL APPS - ORIGINAL APPS ONLY";
     return "OPENED - PRESS ESC TO CLOSE";
 }
 
@@ -335,10 +325,10 @@ static const char *gui_bg_names[6] = { "BG BLUE", "BG PURPLE", "BG TEAL", "BG GR
 static const uint32_t gui_accent_palette[6] = { 0x006B21A8u, 0x00805AD5u, 0x000078D4u, 0x00C0392Bu, 0x0038A169u, 0x00ED64A6u };
 static const char *gui_accent_names[6] = { "ACC DARK PURPLE", "ACC PURPLE", "ACC BLUE", "ACC RED", "ACC GREEN", "ACC PINK" };
 static int gui_accent_idx = 0;
-static const char *gui_desktop[15] = { "TERMINAL","FILES","NANO","CALCULATOR","NOTEPAD","PAINT","JPEG VIEWER","SETTINGS","CLOCK","ALL APPS","BROWSER","MUSIC","BROWSY","RAINBOW","CLIPONG" };
+static const char *gui_desktop[GUI_DESKTOP_COUNT] = { "TERMINAL","FILES","CALCULATOR","NOTEPAD","PAINT","JPEG VIEWER","SETTINGS","CLOCK","ALL APPS","GAMES","RAINBOW","CLIPONG" };
 static int gui_desktop_icons_on = 0;
 static int gui_menu_open = 0;
-static const uint32_t gui_icon_col[15] = { 0x00E53E3Eu, 0x00DD6B20u, 0x00D69E2Eu, 0x0038A169u, 0x003183C9u, 0x006B46C1u, 0x00805AD5u, 0x00ED64A6u, 0x0038B2ACu, 0x00ED8936u, 0x00ECC94Bu, 0x0038A169u, 0x00E53E3Eu, 0x003183C9u, 0x00DD6B20u };
+static const uint32_t gui_icon_col[GUI_DESKTOP_COUNT] = { 0x00E53E3Eu, 0x00DD6B20u, 0x0038A169u, 0x003183C9u, 0x006B46C1u, 0x00805AD5u, 0x00ED64A6u, 0x0038B2ACu, 0x00ED8936u, 0x00ECC94Bu, 0x003183C9u, 0x00DD6B20u };
 static int gui_pong_bx=400, gui_pong_by=200, gui_pong_vx=4, gui_pong_vy=3, gui_pong_py=200, gui_pong_ay=200, gui_pong_sl=0, gui_pong_sr=0, gui_pong_started=0, gui_pong_tick=0;
 static void gui_pong_reset(void) { gui_pong_bx=(int)gui_w/2; gui_pong_by=(int)gui_h/2; gui_pong_vx=4; gui_pong_vy=3; gui_pong_sl=0; gui_pong_sr=0; gui_pong_started=0; }
 static int gui_mines_mine[81], gui_mines_rev[81], gui_mines_flag[81], gui_mines_over=0, gui_mines_won=0, gui_mines_flag_mode=0;
@@ -422,6 +412,7 @@ static void gui_term_push(const char *s)
     for (i=0;i<5;i++) { int j=0; while (gui_term_out[i+1][j]) { gui_term_out[i][j]=gui_term_out[i+1][j]; j++; } gui_term_out[i][j]=0; }
     { int j=0; while (s[j] && j<63) { gui_term_out[5][j]=s[j]; j++; } gui_term_out[5][j]=0; }
 }
+void gui_term_push_public(const char *s) { gui_term_push(s); }
 static void gui_open_generic(const char *title, const char *l0, const char *l1, const char *l2, const char *l3)
 {
     gui_win_title = title; gui_win_lines[0]=l0; gui_win_lines[1]=l1; gui_win_lines[2]=l2; gui_win_lines[3]=l3; gui_win_lines[4]=""; gui_win_count=4; gui_win_visible=1; gui_start_open=0; gui_mode=MODE_WINDOW;
@@ -462,12 +453,12 @@ static void gui_snap_apply(int state)
 }
 static void gui_open_app(const char *name)
 {
-    int i; for (i=0;i<55;i++) if (gui_apps[i]==name) break;
+    int i; for (i=0;i<GUI_APP_COUNT;i++) if (gui_apps[i]==name) break;
     gui_start_open=0; gui_win_visible=1; gui_input_len=0; gui_input[0]=0;
     gui_dragging=0; gui_resizing=0;
     if (name[0]=='M' && name[1]=='S') { gui_mode=MODE_TERMINAL; gui_win_title="MS-DOS"; gui_term_lines=0; gui_term_push("MS-DOS STYLE TERMINAL"); gui_term_push("BLACK - KERNEL ONLY"); gui_term_push("TYPE HELP - UP = HISTORY"); return; }
     if (name[0]=='P' && name[1]=='O' && name[2]=='N') { gui_mode=MODE_PONG; gui_win_title="PONG - FULL SCREEN"; gui_win_norm_x=gui_win_x; gui_win_norm_y=gui_win_y; gui_win_norm_w=gui_win_w; gui_win_norm_h=gui_win_h; gui_snap_apply(3); gui_pong_reset(); return; }
-    if ((name[0]=='B' && name[1]=='R') || (name[0]=='R' && name[1]=='E') || (name[0]=='N' && name[1]=='A') || (name[0]=='P' && name[1]=='A' && name[2]=='T') || (name[0]=='C' && name[1]=='L') || (name[0]=='Z' && name[1]==0)) { gui_run_fse(name); return; }
+    if (name[0]=='C' && name[1]=='L' && name[2]=='I') { gui_run_fse(name); return; } /* CliPong: original-source port */
     if (name[0]=='M' && name[1]=='I' && name[2]=='N') { gui_mode=MODE_MINES; gui_win_title="MINESWEEPER"; gui_snap_apply(0); gui_mines_init(); return; }
     if (name[0]=='S' && name[1]=='N') { gui_mode=MODE_SNAKE; gui_win_title="SNAKE"; gui_snap_apply(0); gui_snake_init(); return; }
     if (name[0]=='R' && name[1]=='A' && name[2]=='I') { gui_mode=MODE_RAINBOW; gui_win_title="RAINBOW"; gui_snap_apply(0); return; }
@@ -602,7 +593,7 @@ static int gui_taskbar_hover_code(void)
 static int gui_hover_code(void)
 {
     int i, code = 0;
-    if (gui_desktop_icons_on) for (i = 0; i < 15; i++) {
+    if (gui_desktop_icons_on) for (i = 0; i < GUI_DESKTOP_COUNT; i++) {
         int x = gui_s(16) + (i % 4) * gui_s(120), y = gui_s(120) + (i / 4) * gui_s(110);
         if (gui_mx >= x && gui_mx < x + gui_s(64) && gui_my >= y && gui_my < y + gui_s(64)) code = i + 1;
     }
@@ -720,10 +711,10 @@ static void gui_draw_taskbar(void)
     if (!gui_clip_intersects(0, ty - gui_s(308) - gui_s(8), (int)gui_w,
                              gui_taskbar_h + gui_s(316))) return; int i, bw = gui_taskbar_btn_w(), bh = gui_taskbar_btn_h(), by = ty + (gui_taskbar_h - bh) / 2;
     gui_fill(0, ty, (int)gui_w, gui_taskbar_h, COL_W11_TASK);
-    { const char *labels[5] = {"START","TERMINAL","FILES","NANO","MS-DOS"}; for (i=0;i<5;i++) { int bx = gui_taskbar_btn_x(i); int hov = (gui_mx >= bx && gui_mx < bx+bw && gui_my >= by && gui_my < by+bh); gui_fill_rounded(bx, by, bw, bh, gui_s(8), hov ? COL_W11_ACCENT : COL_W11_TASK_BTN); if (i==0) { gui_draw_fisix_logo(bx+gui_s(10), by+gui_s(6)); gui_text(bx+gui_s(34), by+gui_s(8), "START", COL_WHITE, COL_TRANSPARENT); } else gui_text(bx+gui_s(10), by+gui_s(8), labels[i], COL_WHITE, COL_TRANSPARENT); } }
+    { const char *labels[5] = {"START","TERMINAL","FILES","NOTEPAD","MS-DOS"}; for (i=0;i<5;i++) { int bx = gui_taskbar_btn_x(i); int hov = (gui_mx >= bx && gui_mx < bx+bw && gui_my >= by && gui_my < by+bh); gui_fill_rounded(bx, by, bw, bh, gui_s(8), hov ? COL_W11_ACCENT : COL_W11_TASK_BTN); if (i==0) { gui_draw_fisix_logo(bx+gui_s(10), by+gui_s(6)); gui_text(bx+gui_s(34), by+gui_s(8), "START", COL_WHITE, COL_TRANSPARENT); } else gui_text(bx+gui_s(10), by+gui_s(8), labels[i], COL_WHITE, COL_TRANSPARENT); } }
     { int tw = gui_s(180), tx = (int)gui_w - tw - gui_s(12); gui_fill_rounded(tx, by, tw, bh, gui_s(8), COL_W11_TASK_BTN); rtc_time_t rt; if (generic_rtc_read(&rt)) { char tb[8]; tb[0]=(char)('0'+rt.hour/10); tb[1]=(char)('0'+rt.hour%10); tb[2]=':'; tb[3]=(char)('0'+rt.minute/10); tb[4]=(char)('0'+rt.minute%10); tb[5]=0; gui_text(tx+gui_s(12), by+gui_s(8), tb, COL_WHITE, COL_TRANSPARENT); } else gui_text(tx+gui_s(12), by+gui_s(8), "FISIXOS", COL_WHITE, COL_TRANSPARENT); }
     if (gui_start_open) {
-        int mw = gui_s(320), mx = ((int)gui_w - mw) / 2, mh = gui_s(300), my = ty - mh - gui_s(8); const char *items[6] = {"TERMINAL","FILES","NANO","CALCULATOR","ALL APPS","SHUTDOWN"};
+        int mw = gui_s(320), mx = ((int)gui_w - mw) / 2, mh = gui_s(300), my = ty - mh - gui_s(8); const char *items[6] = {"TERMINAL","FILES","NOTEPAD","CALCULATOR","ALL APPS","SHUTDOWN"};
         gui_fill(mx+gui_s(4), my+gui_s(4), mw, mh, COL_W11_SHADOW);
         gui_fill_rounded(mx, my, mw, mh, gui_s(12), COL_WHITE);
         for (i=0;i<6;i++) { int iy = my + gui_s(12) + i*gui_s(42); gui_text(mx+gui_s(16), iy, items[i], COL_BLACK, COL_TRANSPARENT); if (i<5) gui_fill(mx+gui_s(12), iy+gui_s(32), mw-gui_s(24), 1, COL_W11_GREY); }
@@ -777,11 +768,7 @@ static void gui_draw_window_content(void)
     }
     if (gui_mode==MODE_FILES) {
         gui_text(wx+24, wy+64, "FILES - BUILTIN FSE", COL_BLACK, COL_WINDOW);
-        gui_text(wx+24, wy+100, "BROWSY.FSE", COL_BLACK, COL_WINDOW);
-        gui_text(wx+24, wy+136, "CLIPONG.FSE", COL_BLACK, COL_WINDOW);
-        gui_text(wx+24, wy+172, "NANO.FSE", COL_BLACK, COL_WINDOW);
-        gui_text(wx+24, wy+208, "PATHIFY.FSE", COL_BLACK, COL_WINDOW);
-        gui_text(wx+24, wy+244, "RETERM.FSE Z.FSE", COL_BLACK, COL_WINDOW);
+        gui_text(wx+24, wy+100, "CLIPONG.FSE", COL_BLACK, COL_WINDOW);
         return;
     }
     if (gui_mode==MODE_PONG) {
@@ -837,7 +824,7 @@ static void gui_draw_window_content(void)
         return;
     }
     if (gui_mode==MODE_ALLAPPS) {
-        for (i=0;i<5;i++) { int idx = gui_allapps_page*5+i; if (idx<55) gui_text(wx+24, wy+64+i*36, gui_apps[idx], COL_BLACK, COL_WINDOW); }
+        for (i=0;i<5;i++) { int idx = gui_allapps_page*5+i; if (idx<GUI_APP_COUNT) gui_text(wx+24, wy+64+i*36, gui_apps[idx], COL_BLACK, COL_WINDOW); }
         gui_text(wx+24, wy+64+5*36, "NEXT PAGE", COL_BLACK, COL_WINDOW); return;
     }
     if (gui_mode==MODE_TERMINAL || gui_mode==MODE_CALC || gui_mode==MODE_NOTEPAD) {
@@ -1040,7 +1027,7 @@ uint32_t gui_width(void) { return gui_w; }
 uint32_t gui_height(void) { return gui_h; }
 static const char *gui_menu_item(int menu,int idx)
 {
-    static const char *file_m[6] = { "TERMINAL","MS-DOS","FILES","NANO","NOTEPAD","SHUTDOWN" };
+    static const char *file_m[6] = { "TERMINAL","MS-DOS","FILES","NOTEPAD","CALCULATOR","SHUTDOWN" };
     static const char *apps_m[7] = { "CALCULATOR","PAINT","JPEG VIEWER","CLOCK","BROWSER","MUSIC","ALL APPS" };
     static const char *games_m[6] = { "PONG","MINESWEEPER","SNAKE","RAINBOW","CHESS","TETRIS" };
     static const char *sett_m[8] = { "BG BLUE","BG PURPLE","BG TEAL","BG GREEN","BG PINK","BG BLACK","RAINBOW ON/OFF","ICONS ON/OFF" };
@@ -1192,7 +1179,7 @@ void gui_trackball_move(int dx, int dy, int buttons)
     int left = buttons & 1, right = buttons & 2, back = buttons & 4, scroll = buttons & 8;
     if (scroll) {
         gui_scroll_accum += dy;
-        if (gui_scroll_accum <= -10) { gui_scroll_accum = 0; if (gui_mode == MODE_ALLAPPS && !lvgl_is_active()) { gui_allapps_page++; if (gui_allapps_page * 5 >= 55) gui_allapps_page = 0; gui_draw_content_only(); } gui_serial("[FisixOS] GUI_TRACKBALL_SCROLL\n"); }
+        if (gui_scroll_accum <= -10) { gui_scroll_accum = 0; if (gui_mode == MODE_ALLAPPS && !lvgl_is_active()) { gui_allapps_page++; if (gui_allapps_page * 5 >= GUI_APP_COUNT) gui_allapps_page = 0; gui_draw_content_only(); } gui_serial("[FisixOS] GUI_TRACKBALL_SCROLL\n"); }
         else if (gui_scroll_accum >= 10) { gui_scroll_accum = 0; if (gui_mode == MODE_ALLAPPS && !lvgl_is_active()) { gui_allapps_page--; if (gui_allapps_page < 0) gui_allapps_page = 0; gui_draw_content_only(); } gui_serial("[FisixOS] GUI_TRACKBALL_SCROLL\n"); }
         gui_prev_left = 0; gui_prev_right = 0; gui_prev_back = 0;
         return;
@@ -1527,19 +1514,16 @@ static void gui_term_exec(void)
     if (gui_playemu_is(gui_input)) { gui_playemu_cmd(); return; }
     if (gui_apk_is(gui_input)) { gui_apk_cmd(); return; }
     if (gui_deb_is(gui_input)) { gui_deb_cmd(); return; }
-    if (gui_input[0]=='B' || gui_input[0]=='b' || gui_input[0]=='R' || gui_input[0]=='r' || gui_input[0]=='N' || gui_input[0]=='n' || gui_input[0]=='P' || gui_input[0]=='p' || gui_input[0]=='C' || gui_input[0]=='c') {
+    if ((gui_input[0]=='I' || gui_input[0]=='i') && (gui_input[1]=='N' || gui_input[1]=='n')) { os_install_command(gui_input); return; }
+    if (gui_input[0]=='C' || gui_input[0]=='c') {
         const char *nm=gui_input; if ((nm[0]=='R' || nm[0]=='r') && (nm[1]=='U' || nm[1]=='u') && (nm[2]=='N' || nm[2]=='n') && nm[3]==' ') nm+=4;
-        if ((nm[0]=='B' || nm[0]=='b') && (nm[1]=='R' || nm[1]=='r')) gui_run_fse("BROWSY");
-        else if ((nm[0]=='R' || nm[0]=='r') && (nm[1]=='E' || nm[1]=='e')) gui_run_fse("RETERM");
-        else if ((nm[0]=='N' || nm[0]=='n') && (nm[1]=='A' || nm[1]=='a')) gui_run_fse("NANO");
-        else if ((nm[0]=='P' || nm[0]=='p') && (nm[1]=='A' || nm[1]=='a')) gui_run_fse("PATHIFY");
-        else if ((nm[0]=='C' || nm[0]=='c') && (nm[1]=='L' || nm[1]=='l')) gui_run_fse("CLIPONG");
+        if ((nm[0]=='C' || nm[0]=='c') && (nm[1]=='L' || nm[1]=='l')) gui_run_fse("CLIPONG");
         else gui_term_push("UNKNOWN - TRY HELP");
         return;
     }
     if (gui_input[0]=='H' || gui_input[0]=='h') { gui_term_push("HELP ECHO VER APPS DEB GAMING"); }
     else if (gui_input[0]=='V' || gui_input[0]=='v') { gui_term_push("FISIXOS GUI V2"); }
-    else if (gui_input[0]=='A' || gui_input[0]=='a') { gui_term_push("55 APPS IN ALL APPS"); }
+    else if (gui_input[0]=='A' || gui_input[0]=='a') { gui_term_push("ORIGINAL APPS IN ALL APPS"); }
     else if (gui_input[0]=='E' && gui_input[1]=='C') { gui_term_push(gui_input+5); }
     else if (gui_input[0]=='C' && gui_input[1]=='L') { gui_term_lines=0; }
     else { gui_term_push("UNKNOWN - TRY HELP"); }
@@ -1578,7 +1562,7 @@ void gui_mouse_click(int left_down)
     }
     if (gui_start_open && gui_inside(gui_mx,gui_my,((int)gui_w-gui_s(320))/2,ty-gui_s(300)-gui_s(8),gui_s(320),gui_s(300))) {
         int idx=(gui_my-(ty-gui_s(300)-gui_s(8)+gui_s(12)))/gui_s(42);
-        if (idx==0) gui_open_app("TERMINAL"); else if (idx==1) gui_open_app("FILES"); else if (idx==2) gui_open_app("NANO"); else if (idx==3) gui_open_app("CALCULATOR"); else if (idx==4) gui_open_app("ALL APPS"); else if (idx==5) { gui_open_generic("SHUTDOWN","HALTING - REAL HW:","ACPI S5 POWER OFF,","VM FALLBACK: HALT",""); }
+        if (idx==0) gui_open_app("TERMINAL"); else if (idx==1) gui_open_app("FILES"); else if (idx==2) gui_open_app("NOTEPAD"); else if (idx==3) gui_open_app("CALCULATOR"); else if (idx==4) gui_open_app("ALL APPS"); else if (idx==5) { gui_open_generic("SHUTDOWN","HALTING - REAL HW:","ACPI S5 POWER OFF,","VM FALLBACK: HALT",""); }
         gui_draw_window_only(); return;
     }
     gui_start_open=0;
@@ -1587,13 +1571,13 @@ void gui_mouse_click(int left_down)
         if (gui_inside(gui_mx,gui_my,gui_taskbar_btn_x(0),by,bw,bh)) { gui_start_open=1; gui_draw_taskbar_only(); }
         else if (gui_inside(gui_mx,gui_my,gui_taskbar_btn_x(1),by,bw,bh)) { gui_open_app("TERMINAL"); gui_draw_window_only(); }
         else if (gui_inside(gui_mx,gui_my,gui_taskbar_btn_x(2),by,bw,bh)) { gui_open_app("FILES"); gui_draw_window_only(); }
-        else if (gui_inside(gui_mx,gui_my,gui_taskbar_btn_x(3),by,bw,bh)) { gui_open_app("NANO"); gui_draw_window_only(); }
+        else if (gui_inside(gui_mx,gui_my,gui_taskbar_btn_x(3),by,bw,bh)) { gui_open_app("NOTEPAD"); gui_draw_window_only(); }
         else if (gui_inside(gui_mx,gui_my,gui_taskbar_btn_x(4),by,bw,bh)) { gui_open_app("MS-DOS"); gui_draw_window_only(); }
         else gui_draw_taskbar_only();
         return;
     }
     /* Desktop icons, only if they are turned on */
-    if (gui_desktop_icons_on) { for (i=0;i<15;i++) { int x=gui_s(16)+(i%4)*gui_s(120); int y=gui_s(120)+(i/4)*gui_s(110); if (gui_inside(gui_mx,gui_my,x,y,gui_s(64),gui_s(64))) { gui_open_app(gui_desktop[i]); gui_draw_window_only(); return; } } }
+    if (gui_desktop_icons_on) { for (i=0;i<GUI_DESKTOP_COUNT;i++) { int x=gui_s(16)+(i%4)*gui_s(120); int y=gui_s(120)+(i/4)*gui_s(110); if (gui_inside(gui_mx,gui_my,x,y,gui_s(64),gui_s(64))) { gui_open_app(gui_desktop[i]); gui_draw_window_only(); return; } } }
     if (!gui_win_visible) {
         /* Start menu was open and this click closed it, but no
          * window/content repaint follows on this path, so the
@@ -1638,8 +1622,8 @@ void gui_mouse_click(int left_down)
         { int gx=wx+24, gy=wy+96, cx=(gui_mx-gx)/32, cy=(gui_my-gy)/32; if (cx>=0&&cx<9&&cy>=0&&cy<9) { int c=cy*9+cx; if (gui_mines_flag_mode) gui_mines_flag[c]=!gui_mines_flag[c]; else gui_mines_reveal(c); gui_draw_content_only(); return; } }
         gui_draw_content_only(); return;
     }
-    if (gui_mode==MODE_ALLAPPS && gui_inside(gui_mx,gui_my,wx+24,wy+64+5*36,200,32)) { gui_allapps_page++; if (gui_allapps_page*5>=55) gui_allapps_page=0; gui_draw_content_only(); return; }
-    if (gui_mode==MODE_ALLAPPS) { for (i=0;i<5;i++) { int idx=gui_allapps_page*5+i; if (idx<55 && gui_inside(gui_mx,gui_my,wx+24,wy+64+i*36,300,32)) { gui_open_app(gui_apps[idx]); gui_draw_window_only(); return; } } }
+    if (gui_mode==MODE_ALLAPPS && gui_inside(gui_mx,gui_my,wx+24,wy+64+5*36,200,32)) { gui_allapps_page++; if (gui_allapps_page*5>=GUI_APP_COUNT) gui_allapps_page=0; gui_draw_content_only(); return; }
+    if (gui_mode==MODE_ALLAPPS) { for (i=0;i<5;i++) { int idx=gui_allapps_page*5+i; if (idx<GUI_APP_COUNT && gui_inside(gui_mx,gui_my,wx+24,wy+64+i*36,300,32)) { gui_open_app(gui_apps[idx]); gui_draw_window_only(); return; } } }
     if (gui_mode==MODE_WINDOW) {
         if (gui_inside(gui_mx,gui_my,wx+24,wy+wh-48,120,32)) { gui_win_visible=0; gui_draw_close_window();
             gui_lvgl_resume_if_suspended();
@@ -1647,11 +1631,7 @@ void gui_mouse_click(int left_down)
         if (gui_inside(gui_mx,gui_my,wx+160,wy+wh-48,160,32)) { gui_open_app("GAMES"); gui_draw_window_only(); return; }
     }
     if (gui_mode==MODE_FILES) {
-        if (gui_inside(gui_mx,gui_my,wx+24,wy+100,300,32)) { gui_open_app("BROWSY"); gui_draw_window_only(); return; }
-        if (gui_inside(gui_mx,gui_my,wx+24,wy+136,300,32)) { gui_open_app("CLIPONG"); gui_draw_window_only(); return; }
-        if (gui_inside(gui_mx,gui_my,wx+24,wy+172,300,32)) { gui_open_app("NANO"); gui_draw_window_only(); return; }
-        if (gui_inside(gui_mx,gui_my,wx+24,wy+208,300,32)) { gui_open_app("PATHIFY"); gui_draw_window_only(); return; }
-        if (gui_inside(gui_mx,gui_my,wx+24,wy+244,160,32)) { gui_open_app("RETERM"); gui_draw_window_only(); return; }
+        if (gui_inside(gui_mx,gui_my,wx+24,wy+100,300,32)) { gui_open_app("CLIPONG"); gui_draw_window_only(); return; }
     }
     if (gui_mode==MODE_CLOCK && gui_inside(gui_mx,gui_my,wx+24,wy+208,200,32)) { gui_draw_content_only(); return; }
     gui_draw_content_only();

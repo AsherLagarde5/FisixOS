@@ -58,5 +58,10 @@ typedef struct {
        refuses to run. */
     kernel_mem_range_t mem_ranges[KERNEL_MAX_MEM_RANGES];
     uint32_t mem_range_count;
+    /* 2026-12-14: UEFI runtime services pointer (variables,
+       reset, time) for the in-OS image installer's optional
+       Boot####/BootOrder opt-in. Valid after ExitBootServices.
+       0 = not provided (installer then skips NVRAM offers). */
+    void *runtime_services;
 } kernel_boot_info_t;
 #endif

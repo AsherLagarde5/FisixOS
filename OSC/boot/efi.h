@@ -363,6 +363,42 @@ typedef struct EFI_BOOT_SERVICES {
 
 enum { AllocateAnyPages, AllocateMaxAddress, AllocateAddress };
 
+/* ---- Runtime services (survive ExitBootServices) ---- */
+#define EFI_GLOBAL_VARIABLE_GUID \
+    (EFI_GUID){ 0x8be4df61, 0x93ca, 0x11d2, { 0xaa, 0x0d, 0x00, 0xe0, 0x98, 0x03, 0x2b, 0x8c } }
+#define EFI_VARIABLE_NON_VOLATILE 0x00000001u
+#define EFI_VARIABLE_BOOTSERVICE_ACCESS 0x00000002u
+#define EFI_VARIABLE_RUNTIME_ACCESS 0x00000004u
+enum { EfiResetCold = 0, EfiResetWarm = 1, EfiResetShutdown = 2 };
+typedef struct {
+    EFI_TABLE_HEADER Hdr;
+    EFI_STATUS (EFIAPI *GetTime)(EFI_TIME *Time, void *Capabilities);
+    void *SetTime;
+    void *GetWakeupTime;
+    void *SetWakeupTime;
+    void *SetVirtualAddressMap;
+    void *ConvertPointer;
+    EFI_STATUS (EFIAPI *GetVariable)(const CHAR16 *VariableName,
+        const EFI_GUID *VendorGuid, UINT32 *Attributes,
+        UINTN *DataSize, void *Data);
+    void *GetNextVariableName;
+    EFI_STATUS (EFIAPI *SetVariable)(const CHAR16 *VariableName,
+        const EFI_GUID *VendorGuid, UINT32 Attributes,
+        UINTN DataSize, const void *Data);
+    void *GetNextHighMonotonicCount;
+    void (EFIAPI *ResetSystem)(UINT32 ResetType, EFI_STATUS ResetStatus,
+        UINTN DataSize, void *ResetData);
+} EFI_RUNTIME_SERVICES;
+
+/* Device path nodes for Boot#### load options. */
+#define EFI_DEVICE_PATH_PROTOCOL_GUID \
+    (EFI_GUID){ 0x09576e91, 0x6d3f, 0x11d2, { 0x8e, 0x39, 0x00, 0xa0, 0xc9, 0x69, 0x72, 0x3b } }
+typedef struct {
+    uint8_t Type;
+    uint8_t SubType;
+    uint8_t Length[2];
+} EFI_DEVICE_PATH_PROTOCOL;
+
 extern EFI_HANDLE gImageHandle;
 extern EFI_SYSTEM_TABLE *gST;
 extern EFI_BOOT_SERVICES *gBS;

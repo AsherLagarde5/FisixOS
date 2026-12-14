@@ -74,7 +74,7 @@ endif
 ifneq ($(FISIX_LBAE),1)
 KERNEL_C_SRCS := $(filter-out %/lbae.c,$(KERNEL_C_SRCS))
 endif
-KERNEL_OBJS     := $(KERNEL_C_SRCS:.c=.o) $(KERNEL_ASM_SRCS:.S=.o) $(LVGL_OBJS)
+KERNEL_OBJS     := $(KERNEL_C_SRCS:.c=.o) $(KERNEL_ASM_SRCS:.S=.o) $(LVGL_OBJS) boot/install_image.o
 KERNEL_RUNTIME_OBJS := $(filter-out kernel/drivers/eosfs.o kernel/drivers/accounts.o,$(KERNEL_OBJS))
 
 KERNEL_ELF := kernel/kernel.elf
@@ -84,7 +84,11 @@ EFI_SRC  = boot/efi_main.c
 EFI_OBJ  = boot/efi_main.o
 EFI_ELF  = EFI/BOOT/BOOTX64.elf
 EFI_BIN  = EFI/BOOT/BOOTX64.EFI
-LOADER_OBJS = $(EFI_OBJ) kernel/drivers/eosfs.o kernel/drivers/accounts.o kernel/drivers/part.o kernel/drivers/fat.o kernel/drivers/block.o kernel/drivers/bootcfg.o kernel/drivers/ntfs.o
+# Bootloader modules (2026-12-14): EFI classifier, microkernel +
+# servers, BOOTNEXT.JSON, image installer core. mk_servers reuses
+# the kernel NVMe/PCI drivers post-ExitBootServices.
+BOOTLOADER_OBJS = boot/bootdetect.o boot/microkernel.o boot/bootnext.o boot/mk_servers.o boot/install_image.o kernel/drivers/nvme.o kernel/drivers/pci.o
+LOADER_OBJS = $(EFI_OBJ) $(BOOTLOADER_OBJS) kernel/drivers/eosfs.o kernel/drivers/accounts.o kernel/drivers/part.o kernel/drivers/fat.o kernel/drivers/block.o kernel/drivers/bootcfg.o kernel/drivers/ntfs.o
 # Installed-only copy: same loader source, Installer menu/command
 # compiled out (FISIX_INSTALLED_BUILD=1). The installer writes this
 # file to a target disk as EFI/BOOT/BOOTX64.EFI; it is never a copy
@@ -93,7 +97,7 @@ LOADER_OBJS = $(EFI_OBJ) kernel/drivers/eosfs.o kernel/drivers/accounts.o kernel
 INSTALLED_OBJ = boot/efi_main_installed.o
 INSTALLED_ELF = EFI/BOOT/INSTALLED.elf
 INSTALLED_BIN = EFI/BOOT/INSTAL.BIN
-INSTALLED_LOADER_OBJS = $(INSTALLED_OBJ) kernel/drivers/eosfs.o kernel/drivers/accounts.o kernel/drivers/part.o kernel/drivers/fat.o kernel/drivers/block.o kernel/drivers/bootcfg.o kernel/drivers/ntfs.o
+INSTALLED_LOADER_OBJS = $(INSTALLED_OBJ) $(BOOTLOADER_OBJS) kernel/drivers/eosfs.o kernel/drivers/accounts.o kernel/drivers/part.o kernel/drivers/fat.o kernel/drivers/block.o kernel/drivers/bootcfg.o kernel/drivers/ntfs.o
 
 ISO_DIR  = iso
 ISO_IMG  = FisixOS.iso
@@ -149,20 +153,24 @@ fresh-vars:
 	fi
 
 # === Create a proper ESP image ===
-$(ESP_IMG): $(EFI_BIN) $(INSTALLED_BIN) $(KERNEL_BIN)
-	dd if=/dev/zero of=$(ESP_IMG) bs=1M count=32 status=none
+$(ESP_IMG): $(EFI_BIN) $(KERNEL_BIN) install-image
+	dd if=/dev/zero of=$(ESP_IMG) bs=1M count=256 status=none
 	mkfs.fat -F 32 $(ESP_IMG)
 	mmd -i $(ESP_IMG) ::/EFI
 	mmd -i $(ESP_IMG) ::/EFI/BOOT
 	mcopy -i $(ESP_IMG) $(EFI_BIN) ::/EFI/BOOT/BOOTX64.EFI
-	mcopy -i $(ESP_IMG) $(INSTALLED_BIN) ::/EFI/BOOT/INSTAL.BIN
+	mmd -i $(ESP_IMG) ::/FISIXOS
+	mcopy -i $(ESP_IMG) FISIXOS/INSTALL.IMG ::/FISIXOS/INSTALL.IMG
+	mcopy -i $(ESP_IMG) FISIXOS/INSTALL.IMG.sha256 ::/FISIXOS/INSTALL.SHA
+	mcopy -i $(ESP_IMG) FISIXOS/PARTITION.IMG ::/FISIXOS/PARTITION.IMG
+	mcopy -i $(ESP_IMG) FISIXOS/PARTITION.IMG.sha256 ::/FISIXOS/PARTITION.SHA
 	mcopy -i $(ESP_IMG) $(KERNEL_BIN) ::/kernel.bin
 	mmd -i $(ESP_IMG) ::/SYSTEM
 	mmd -i $(ESP_IMG) ::/SYSTEM/APPS
 	mmd -i $(ESP_IMG) ::/SYSTEM/DATA
 	mmd -i $(ESP_IMG) ::/SYSTEM/DRIVERS
-	mcopy -i $(ESP_IMG) builtin-tools/compiled/*.fse ::/SYSTEM/APPS/
-	mcopy -i $(ESP_IMG) builtin-tools/compiled/*.fse ::/
+	mcopy -i $(ESP_IMG) builtin-tools/compiled/clipong.fse ::/SYSTEM/APPS/
+	mcopy -i $(ESP_IMG) builtin-tools/compiled/clipong.fse ::/
 	printf 'SYSTEM/APPS;SYSTEM/DRIVERS' > PATH.TXT
 	mcopy -i $(ESP_IMG) PATH.TXT ::/SYSTEM/PATH.TXT
 	rm -f PATH.TXT
@@ -171,24 +179,27 @@ $(ESP_IMG): $(EFI_BIN) $(INSTALLED_BIN) $(KERNEL_BIN)
 	rm -f startup.nsh
 
 # === Create a pure UEFI-bootable ISO (real UEFI firmware; also works in VirtualBox/QEMU) ===
-iso: $(ESP_IMG)
+iso: $(ESP_IMG) install-image
 	mkdir -p $(ISO_DIR)/EFI/BOOT
 	cp $(EFI_BIN) $(ISO_DIR)/EFI/BOOT/BOOTX64.EFI
-	cp $(INSTALLED_BIN) $(ISO_DIR)/EFI/BOOT/INSTAL.BIN
 	cp $(KERNEL_BIN) $(ISO_DIR)/kernel.bin
-	dd if=/dev/zero of=$(ISO_DIR)/esp.img bs=1M count=16 status=none
-	mkfs.fat -F 16 $(ISO_DIR)/esp.img
+	dd if=/dev/zero of=$(ISO_DIR)/esp.img bs=1M count=256 status=none
+	mkfs.fat -F 32 $(ISO_DIR)/esp.img
 	mmd -i $(ISO_DIR)/esp.img ::/EFI
 	mmd -i $(ISO_DIR)/esp.img ::/EFI/BOOT
 	mcopy -i $(ISO_DIR)/esp.img $(EFI_BIN) ::/EFI/BOOT/BOOTX64.EFI
-	mcopy -i $(ISO_DIR)/esp.img $(INSTALLED_BIN) ::/EFI/BOOT/INSTAL.BIN
+	mmd -i $(ISO_DIR)/esp.img ::/FISIXOS
+	mcopy -i $(ISO_DIR)/esp.img FISIXOS/INSTALL.IMG ::/FISIXOS/INSTALL.IMG
+	mcopy -i $(ISO_DIR)/esp.img FISIXOS/INSTALL.IMG.sha256 ::/FISIXOS/INSTALL.SHA
+	mcopy -i $(ISO_DIR)/esp.img FISIXOS/PARTITION.IMG ::/FISIXOS/PARTITION.IMG
+	mcopy -i $(ISO_DIR)/esp.img FISIXOS/PARTITION.IMG.sha256 ::/FISIXOS/PARTITION.SHA
 	mcopy -i $(ISO_DIR)/esp.img $(KERNEL_BIN) ::/kernel.bin
 	mmd -i $(ISO_DIR)/esp.img ::/SYSTEM
 	mmd -i $(ISO_DIR)/esp.img ::/SYSTEM/APPS
 	mmd -i $(ISO_DIR)/esp.img ::/SYSTEM/DATA
 	mmd -i $(ISO_DIR)/esp.img ::/SYSTEM/DRIVERS
-	mcopy -i $(ISO_DIR)/esp.img builtin-tools/compiled/*.fse ::/SYSTEM/APPS/
-	mcopy -i $(ISO_DIR)/esp.img builtin-tools/compiled/*.fse ::/
+	mcopy -i $(ISO_DIR)/esp.img builtin-tools/compiled/clipong.fse ::/SYSTEM/APPS/
+	mcopy -i $(ISO_DIR)/esp.img builtin-tools/compiled/clipong.fse ::/
 	printf 'SYSTEM/APPS;SYSTEM/DRIVERS' > $(ISO_DIR)/PATH.TXT
 	mcopy -i $(ISO_DIR)/esp.img $(ISO_DIR)/PATH.TXT ::/SYSTEM/PATH.TXT
 	rm -f $(ISO_DIR)/PATH.TXT
@@ -231,6 +242,66 @@ run-iso: iso $(QEMU_TEST_DISK) fresh-vars
 		-hdb $(QEMU_TEST_DISK) \
 		-boot d \
 		-net none
+
+# === Bootloader targets (2026-12-14) ===
+# make bootloader: only the normal FisixOS bootloader.
+# make multiboot-bootloader: specialized standalone Linux +
+#   Windows (+ Haiku/Android-x86/LiberNT/macOS OpenCore)
+#   multiboot bootloader, EFI/BOOT/MULTIBOOT.EFI.
+# make install-image: prebuilt INSTALL.IMG + PARTITION.IMG
+#   (+ .sha256 sidecars) under FISIXOS/; payload is the
+#   installed-only bootloader + kernel + clipong.fse only.
+#   Images are build artifacts, never pushed to GitHub.
+# make host-tests: classifier/microkernel/installer host tests.
+.PHONY: bootloader multiboot-bootloader install-image host-tests help
+bootloader: $(EFI_BIN)
+	@echo "Normal FisixOS bootloader: $(EFI_BIN)"
+
+MULTIBOOT_OBJ = boot/efi_main_multiboot.o
+MULTIBOOT_ELF = EFI/BOOT/MULTIBOOT.elf
+MULTIBOOT_BIN = EFI/BOOT/MULTIBOOT.EFI
+$(MULTIBOOT_OBJ): $(EFI_SRC)
+	$(CC) $(CFLAGS) -DFISIX_MULTIBOOT_BOOTLOADER=1 -c $< -o $@
+$(MULTIBOOT_BIN): $(MULTIBOOT_OBJ) $(BOOTLOADER_OBJS) kernel/drivers/eosfs.o kernel/drivers/accounts.o kernel/drivers/part.o kernel/drivers/fat.o kernel/drivers/block.o kernel/drivers/bootcfg.o kernel/drivers/ntfs.o
+	mkdir -p EFI/BOOT
+	$(CC) -nostdlib -Wl,-T,efi.ld -o $(MULTIBOOT_ELF) $^ \
+		-Wl,-shared -Wl,-Bsymbolic -Wl,-znocombreloc
+	$(OBJCOPY) -I elf64-x86-64 -O efi-app-x86_64 --image-base 0x100000 $(MULTIBOOT_ELF) $(MULTIBOOT_BIN) || \
+	$(OBJCOPY) --target=efi-app-x86_64 --image-base 0x100000 $(MULTIBOOT_ELF) $(MULTIBOOT_BIN)
+	rm -f $(MULTIBOOT_ELF)
+multiboot-bootloader: $(MULTIBOOT_BIN)
+	@echo "Specialized multiboot bootloader: $(MULTIBOOT_BIN)"
+
+install-image: $(INSTALLED_BIN) $(KERNEL_BIN)
+	mkdir -p FISIXOS
+	printf '\\EFI\\BOOT\\BOOTX64.EFI\n' > FISIXOS/startup.nsh
+	python3 tools/make_install_image.py \
+		--out FISIXOS/INSTALL.IMG \
+		--partition-out FISIXOS/PARTITION.IMG \
+		--efi $(INSTALLED_BIN) --kernel $(KERNEL_BIN) \
+		--startup FISIXOS/startup.nsh \
+		--add builtin-tools/compiled/clipong.fse:CLIPONG.FSE
+	python3 tools/make_install_image.py --verify FISIXOS/INSTALL.IMG
+	python3 tools/make_install_image.py --verify FISIXOS/PARTITION.IMG
+
+host-tests:
+	cc -std=c99 -Wall -Wextra -Iboot -o /tmp/bootdetect_host_test tools/bootdetect_host_test.c boot/bootdetect.c
+	/tmp/bootdetect_host_test
+	cc -std=c99 -Wall -Wextra -Iboot -o /tmp/microkernel_host_test tools/microkernel_host_test.c boot/microkernel.c boot/bootnext.c
+	/tmp/microkernel_host_test
+	cc -std=c99 -Wall -Wextra -Iboot -o /tmp/install_image_host_test tools/install_image_host_test.c boot/install_image.c
+	/tmp/install_image_host_test
+	python3 tools/test_make_install_image.py
+
+help:
+	@echo "make              normal FisixOS bootloader (EFI/BOOT/BOOTX64.EFI)"
+	@echo "make bootloader   only the normal FisixOS bootloader"
+	@echo "make multiboot-bootloader  specialized Linux/Windows multiboot bootloader"
+	@echo "make install-image  INSTALL.IMG + PARTITION.IMG installer images"
+	@echo "make host-tests   bootloader classifier/microkernel/installer tests"
+	@echo "make kernel       kernel.bin"
+	@echo "make iso          bootable ISO with installer images"
+	@echo "See docs/BOOTLOADER.md"
 
 clean:
 	rm -rf EFI $(ISO_DIR) $(ISO_IMG) $(ESP_IMG) OVMF_VARS.fd \

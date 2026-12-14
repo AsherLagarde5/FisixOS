@@ -1,5 +1,6 @@
 #include <stdint.h>
 #include "boot_info.h"
+#include "drivers/os_install.h"
 #include "cpu.h"
 #include "drivers/memory.h"
 #include "drivers/acpi.h"
@@ -176,6 +177,7 @@ void kernel_startup(const kernel_boot_info_t *boot_info)
     debug_print("[FisixOS] memory_set_total_bytes OK\n");
 
     acpi_set_rsdp(boot_info->rsdp);
+    os_install_set_runtime_services(boot_info->runtime_services);
     debug_print("[FisixOS] acpi_set_rsdp OK, acpi_available = ");
     debug_print_u32((uint32_t)acpi_is_available());
     debug_print("\n");
