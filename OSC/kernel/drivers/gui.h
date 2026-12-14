@@ -30,6 +30,13 @@ int gui_load_jpeg(const uint8_t *data, uint32_t len);
    Call this in a tight loop from kernel_startup(). */
 int gui_poll_input(void);
 void gui_open_app_public(const char *name);
+/* External framebuffer painters (LVGL flush): call erase with
+ * the native-coord rect about to be painted; if it touches the
+ * cursor box the cursor is erased cleanly first, then redraw
+ * after painting saves a fresh box. Prevents stale-box ghost
+ * patches when LVGL repaints under the cursor. */
+void gui_cursor_erase_for_external(int x, int y, int w, int h);
+void gui_cursor_redraw_after_external(void);
 int gui_pointer_down(void);
 void gui_tick(void);
 /* On-screen boot debug, 2026-10-30: serial-only debug is invisible

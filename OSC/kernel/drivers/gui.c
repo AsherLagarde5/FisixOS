@@ -71,6 +71,10 @@ static void gui_draw_window_only(void);
 static void gui_draw_content_only(void);
 static void gui_draw_close_window(void);
 static void gui_redraw_window_move(int ox,int oy,int ow,int oh);
+static void gui_draw_scene(void);
+static void gui_draw_region(int x, int y, int w, int h);
+static void gui_draw_taskbar_only(void);
+static void gui_draw_menu_only(void);
 static int gui_taskbar_btn_w(void);
 static int gui_taskbar_btn_h(void);
 static int gui_taskbar_start_x(void);
@@ -142,9 +146,16 @@ static int gui_wait_in_empty(void) { uint32_t t = 100000; while (t--) { if ((gui
 static int gui_wait_out_full(void) { uint32_t t = 100000; while (t--) { if (gui_inb(0x64) & 0x01) return 1; } return 0; }
 #endif
 
+/* Dirty-region clip: when on, gui_put/gui_fill only write
+ * inside this rect. gui_draw_region uses it to repaint the
+ * full scene in correct z-order but only touch the pixels
+ * that actually changed. */
+static int gui_clip_on = 0;
+static int gui_clip_x0 = 0, gui_clip_y0 = 0, gui_clip_x1 = 0, gui_clip_y1 = 0;
 static void gui_put(int x, int y, uint32_t col)
 {
     if (!gui_ready || x < 0 || y < 0 || (uint32_t)x >= gui_w || (uint32_t)y >= gui_h) return;
+    if (gui_clip_on && (x < gui_clip_x0 || x >= gui_clip_x1 || y < gui_clip_y0 || y >= gui_clip_y1)) return;
     gui_fb[(uint32_t)y * gui_pitch + (uint32_t)x] = col;
 }
 static void gui_fill(int x, int y, int w, int h, uint32_t col)
@@ -154,8 +165,26 @@ static void gui_fill(int x, int y, int w, int h, uint32_t col)
     if (y < 0) { h += y; y = 0; }
     if (x + w > (int)gui_w) w = (int)gui_w - x;
     if (y + h > (int)gui_h) h = (int)gui_h - y;
+    if (gui_clip_on) {
+        if (x < gui_clip_x0) { w -= gui_clip_x0 - x; x = gui_clip_x0; }
+        if (y < gui_clip_y0) { h -= gui_clip_y0 - y; y = gui_clip_y0; }
+        if (x + w > gui_clip_x1) w = gui_clip_x1 - x;
+        if (y + h > gui_clip_y1) h = gui_clip_y1 - y;
+    }
     if (w <= 0 || h <= 0) return;
     for (yy = y; yy < y + h; yy++) { uint32_t *row = gui_fb + (uint32_t)yy * gui_pitch + (uint32_t)x; for (xx = 0; xx < w; xx++) row[xx] = col; }
+}
+/* Dirty-region CPU skip, 2026-12-14: clipping alone stopped the
+ * writes outside a small region, but the scene walk still ran
+ * every element (full-height gradient, every icon, the whole
+ * window content) on every mouse packet, so a hover repaint
+ * cost like a full redraw and the refresh felt unfinished.
+ * Elements that cannot touch the clip rect are now skipped. */
+static int gui_clip_intersects(int x, int y, int w, int h)
+{
+    if (!gui_clip_on) return 1;
+    return x < gui_clip_x1 && x + w > gui_clip_x0 &&
+           y < gui_clip_y1 && y + h > gui_clip_y0;
 }
 static void gui_border(int x, int y, int w, int h, uint32_t col)
 {
@@ -233,6 +262,7 @@ static void gui_text(int x, int y, const char *s, uint32_t fg, uint32_t bg)
         if (c >= 'a' && c <= 'z') c = (char)(c - 'a' + 'A');
         if (c < ' ' || c > '~') { cx += cw; s++; continue; }
         g = gui_font[(int)c - ' '];
+        if (!gui_clip_intersects(cx, y, cw, cw)) { cx += cw; s++; continue; }
         if (bg != COL_TRANSPARENT) gui_fill(cx, y, cw, cw, bg);
         for (row = 0; row < 8; row++) for (col = 0; col < 8; col++) if (g[row] & (0x80 >> col)) gui_fill(cx + col * gui_font_px, y + row * gui_font_px, gui_font_px, gui_font_px, fg);
         cx += cw; s++;
@@ -458,12 +488,22 @@ static void gui_open_app(const char *name)
 void gui_open_app_public(const char *name)
 {
     if (!name) return;
+    /* The old-GUI window must not paint over a live LVGL
+     * shell; callers suspend first, this keeps it true even
+     * if a future caller forgets. Close resumes LVGL. */
+    if (lvgl_is_active()) lvgl_port_suspend();
     gui_open_app(name);
     gui_draw();
 }
 #define GUI_CUR_BOX 64
 static uint32_t gui_cursor_saved[GUI_CUR_BOX * GUI_CUR_BOX];
 static int gui_cursor_saved_x = 0, gui_cursor_saved_y = 0, gui_cursor_saved_valid = 0;
+/* Set when an external painter (LVGL flush) erased the cursor
+ * cleanly and it must be redrawn over the new pixels. Without
+ * this, LVGL repainting a widget under the cursor left the
+ * saved box stale, and the next mouse move restored that
+ * stale patch over the shell - a ghost patch per move. */
+static int gui_cursor_erased = 0;
 static void gui_save_cursor_box(void)
 {
     int dx, dy;
@@ -515,8 +555,48 @@ static void gui_draw_cursor_shape(void)
 }
 static void gui_draw_cursor(void)
 {
+    gui_cursor_erased = 0;
     gui_save_cursor_box();
     gui_draw_cursor_shape();
+}
+/* The framebuffer was repainted by someone else (boot logo,
+ * debug screen): the saved box no longer matches what is
+ * under the cursor, so never restore it. */
+static void gui_cursor_forget(void)
+{
+    gui_cursor_saved_valid = 0;
+    gui_cursor_erased = 0;
+}
+/* External painter hook (LVGL flush, gui.h): if the rect about
+ * to be painted touches the cursor box, erase the cursor by
+ * restoring its box BEFORE the paint, so no cursor pixels are
+ * half-covered and no stale box survives. Pair with
+ * gui_cursor_redraw_after_external() once painting is done. */
+void gui_cursor_erase_for_external(int x, int y, int w, int h)
+{
+    if (!gui_ready || !gui_cursor_saved_valid) return;
+    if (gui_cursor_saved_x < x + w && gui_cursor_saved_x + GUI_CUR_BOX > x &&
+        gui_cursor_saved_y < y + h && gui_cursor_saved_y + GUI_CUR_BOX > y) {
+        gui_restore_cursor_box();
+        gui_cursor_erased = 1;
+    }
+}
+void gui_cursor_redraw_after_external(void)
+{
+    if (!gui_ready || !gui_cursor_erased) return;
+    gui_draw_cursor();
+}
+static int gui_taskbar_hover_code(void)
+{
+    int i, ty = (int)gui_h - gui_taskbar_h;
+    int by = ty + (gui_taskbar_h - gui_taskbar_btn_h()) / 2;
+    for (i = 0; i < 5; i++) {
+        int bx = gui_taskbar_btn_x(i);
+        if (gui_mx >= bx && gui_mx < bx + gui_taskbar_btn_w() &&
+            gui_my >= by && gui_my < by + gui_taskbar_btn_h())
+            return i + 1;
+    }
+    return 0;
 }
 static int gui_hover_code(void)
 {
@@ -529,14 +609,27 @@ static int gui_hover_code(void)
 }
 static void gui_move_to(int nx, int ny)
 {
-    int old_hover, new_hover, paint_px = -1, paint_py = 0;
+    int old_hover, new_hover, old_tb, new_tb, paint_px = -1, paint_py = 0;
     if (!gui_ready) return;
     if (nx < 0) nx = 0; if (ny < 0) ny = 0;
     if (nx >= (int)gui_w) nx = (int)gui_w - 1; if (ny >= (int)gui_h) ny = (int)gui_h - 1;
     if (nx == gui_mx && ny == gui_my) return;
     old_hover = gui_hover_code();
+    old_tb = gui_taskbar_hover_code();
     gui_restore_cursor_box();
+    gui_cursor_erased = 0;
     gui_mx = nx; gui_my = ny;
+    if (lvgl_is_active()) {
+        /* LVGL shell owns the framebuffer: the cursor is the
+         * only old-GUI thing drawn over it. Feed the pointer
+         * so LVGL hover tracks the move (it used to update
+         * only on click), and never repaint old-GUI hover,
+         * drag, paint or game state over the shell. */
+        lvgl_port_feed_pointer(gui_mx, gui_my, gui_pointer_held);
+        gui_save_cursor_box();
+        gui_draw_cursor_shape();
+        return;
+    }
     if (gui_mode == MODE_PAINT && gui_prev_left) {
         int wx = gui_win_x, wy = gui_win_y;
         paint_px = gui_mx - (wx + 24); paint_py = gui_my - (wy + 64);
@@ -559,8 +652,31 @@ static void gui_move_to(int nx, int ny)
     }
     if (gui_mode == MODE_PONG) { gui_pong_py = gui_my - 80; if (gui_pong_py < 0) gui_pong_py = 0; if (gui_pong_py > (int)gui_h - 120) gui_pong_py = (int)gui_h - 120; }
     new_hover = gui_hover_code();
-    if (new_hover != old_hover) { gui_draw(); return; }
+    new_tb = gui_taskbar_hover_code();
     if (paint_px >= 0) gui_put(gui_win_x + 24 + paint_px, gui_win_y + 64 + paint_py, COL_RED);
+    if (new_hover != old_hover || new_tb != old_tb) {
+        /* Icon hover AND taskbar-button hover: the taskbar
+         * highlight used to never repaint on a move, so it
+         * stayed lit after the mouse left (or never lit).
+         * Regions include icon shadow + label. */
+        int hov[2] = { old_hover, new_hover }; int i;
+        int tb[2] = { old_tb, new_tb };
+        for (i = 0; i < 2; i++) if (hov[i] > 0) {
+            int idx = hov[i] - 1;
+            gui_draw_region(gui_s(16) + (idx % 4) * gui_s(120),
+                            gui_s(120) + (idx / 4) * gui_s(110),
+                            gui_s(116), gui_s(96));
+        }
+        for (i = 0; i < 2; i++) if (tb[i] > 0) {
+            int ty = (int)gui_h - gui_taskbar_h;
+            int by = ty + (gui_taskbar_h - gui_taskbar_btn_h()) / 2;
+            gui_draw_region(gui_taskbar_btn_x(tb[i] - 1) - gui_s(4),
+                            by - gui_s(4),
+                            gui_taskbar_btn_w() + gui_s(8),
+                            gui_taskbar_btn_h() + gui_s(8));
+        }
+        return;
+    }
     gui_save_cursor_box();
     gui_draw_cursor_shape();
 }
@@ -570,6 +686,7 @@ static void gui_draw_desktop_icons(void)
     for (i=0;i<15;i++) {
         int x = gui_s(16) + (i % 4) * gui_s(120); int y = gui_s(120) + (i / 4) * gui_s(110);
         int sz = gui_s(64);
+        if (!gui_clip_intersects(x, y, gui_s(116), gui_s(96))) continue;
         int hover = (gui_mx >= x && gui_mx < x+sz && gui_my >= y && gui_my < y+sz);
         char shortn[10]; gui_short_name(gui_desktop[i], shortn);
         gui_fill(x+gui_s(4), y+gui_s(4), sz, sz, COL_W11_SHADOW);
@@ -597,7 +714,10 @@ static int gui_taskbar_start_x(void) { int total = 5 * gui_taskbar_btn_w() + 4 *
 static int gui_taskbar_btn_x(int idx) { return gui_taskbar_start_x() + idx * (gui_taskbar_btn_w() + gui_s(8)); }
 static void gui_draw_taskbar(void)
 {
-    int ty = (int)gui_h - gui_taskbar_h; int i, bw = gui_taskbar_btn_w(), bh = gui_taskbar_btn_h(), by = ty + (gui_taskbar_h - bh) / 2;
+    int ty = (int)gui_h - gui_taskbar_h;
+    /* Taskbar strip plus the Start menu above it. */
+    if (!gui_clip_intersects(0, ty - gui_s(308) - gui_s(8), (int)gui_w,
+                             gui_taskbar_h + gui_s(316))) return; int i, bw = gui_taskbar_btn_w(), bh = gui_taskbar_btn_h(), by = ty + (gui_taskbar_h - bh) / 2;
     gui_fill(0, ty, (int)gui_w, gui_taskbar_h, COL_W11_TASK);
     { const char *labels[5] = {"START","TERMINAL","FILES","NANO","MS-DOS"}; for (i=0;i<5;i++) { int bx = gui_taskbar_btn_x(i); int hov = (gui_mx >= bx && gui_mx < bx+bw && gui_my >= by && gui_my < by+bh); gui_fill_rounded(bx, by, bw, bh, gui_s(8), hov ? COL_W11_ACCENT : COL_W11_TASK_BTN); if (i==0) { gui_draw_fisix_logo(bx+gui_s(10), by+gui_s(6)); gui_text(bx+gui_s(34), by+gui_s(8), "START", COL_WHITE, COL_TRANSPARENT); } else gui_text(bx+gui_s(10), by+gui_s(8), labels[i], COL_WHITE, COL_TRANSPARENT); } }
     { int tw = gui_s(180), tx = (int)gui_w - tw - gui_s(12); gui_fill_rounded(tx, by, tw, bh, gui_s(8), COL_W11_TASK_BTN); rtc_time_t rt; if (generic_rtc_read(&rt)) { char tb[8]; tb[0]=(char)('0'+rt.hour/10); tb[1]=(char)('0'+rt.hour%10); tb[2]=':'; tb[3]=(char)('0'+rt.minute/10); tb[4]=(char)('0'+rt.minute%10); tb[5]=0; gui_text(tx+gui_s(12), by+gui_s(8), tb, COL_WHITE, COL_TRANSPARENT); } else gui_text(tx+gui_s(12), by+gui_s(8), "FISIXOS", COL_WHITE, COL_TRANSPARENT); }
@@ -695,19 +815,22 @@ static void gui_draw_window_content(void)
     }
     if (gui_mode==MODE_PAINT) {
         int x,y; gui_fill(wx+24, wy+64, 320, 200, COL_WHITE);
-        for (y=0;y<200;y++) for (x=0;x<320;x++) if (gui_paint[y*320+x]) gui_put(wx+24+x, wy+64+y, COL_RED);
+        for (y=0;y<200;y++) { if (!gui_clip_intersects(wx+24, wy+64+y, 320, 1)) continue;
+            for (x=0;x<320;x++) if (gui_paint[y*320+x]) gui_put(wx+24+x, wy+64+y, COL_RED); }
         gui_text(wx+360, wy+64, "DRAG TO PAINT", COL_BLACK, COL_WINDOW); return;
     }
     if (gui_mode==MODE_JPEG) {
         int x,y;
         if (gui_jpeg_w && gui_jpeg_h) {
-            for (y=0;y<(int)gui_jpeg_h && y<160;y++) for (x=0;x<(int)gui_jpeg_w && x<320;x++) {
+            for (y=0;y<(int)gui_jpeg_h && y<160;y++) { if (!gui_clip_intersects(wx+24, wy+64+y, 320, 1)) continue;
+              for (x=0;x<(int)gui_jpeg_w && x<320;x++) {
                 uint8_t *px = gui_jpeg_rgb + ((uint32_t)y * gui_jpeg_w + (uint32_t)x) * 3;
                 gui_put(wx+24+x, wy+64+y, ((uint32_t)px[0]<<16) | ((uint32_t)px[1]<<8) | px[2]);
-            }
+              } }
             gui_text(wx+360, wy+64, "JPEG VIEWER", COL_BLACK, COL_WINDOW); gui_text(wx+360, wy+96, "DCT DECODED", COL_BLACK, COL_WINDOW);
         } else {
-            for (y=0;y<160;y++) for (x=0;x<320;x++) { uint32_t c = ((x*255/320)<<16) | ((y*255/160)<<8) | 128; gui_put(wx+24+x, wy+64+y, c); }
+            for (y=0;y<160;y++) { if (!gui_clip_intersects(wx+24, wy+64+y, 320, 1)) continue;
+              for (x=0;x<320;x++) { uint32_t c = ((x*255/320)<<16) | ((y*255/160)<<8) | 128; gui_put(wx+24+x, wy+64+y, c); } }
             gui_text(wx+360, wy+64, "JPEG VIEWER", COL_BLACK, COL_WINDOW); gui_text(wx+360, wy+96, "DCT READY", COL_BLACK, COL_WINDOW); gui_text(wx+360, wy+128, "NO FILE LOADED", COL_BLACK, COL_WINDOW);
         }
         return;
@@ -730,6 +853,7 @@ static void gui_draw_window(void)
 {
     int wx=gui_win_x, wy=gui_win_y, ww=gui_win_w, wh=gui_win_h, th=gui_s(40);
     if (!gui_win_visible) return;
+    if (!gui_clip_intersects(wx, wy, ww + gui_s(4), wh + gui_s(4))) return;
     gui_fill(wx+gui_s(4), wy+gui_s(4), ww, wh, COL_W11_SHADOW);
     gui_fill_rounded(wx, wy, ww, wh, gui_s(12), COL_WINDOW);
     gui_fill(wx, wy+th, ww, 1, COL_W11_GREY);
@@ -740,51 +864,147 @@ static void gui_draw_window(void)
     gui_fill_rounded(wx+ww-gui_s(24), wy+wh-gui_s(24), gui_s(24), gui_s(24), gui_s(6), COL_W11_GREY);
     gui_draw_window_content();
 }
-/* Full-redraw helpers, 2026-10-30 refresh fix: opening a window, selecting
- * an app, or typing in one used to call gui_draw(), repainting
- * the whole screen. Now most updates redraw only the area
- * that actually changed - the window, its content, the
- * taskbar, or the old window rect on a move/close - the
- * same idea as the cursor-only move fix. gui_draw() is
- * still used for the first draw and for a background
- * colour change, where the whole desktop really does change. */
+/* Dirty-region redraw, 2026-12-11: a small update used to
+ * repaint the whole screen, because every *_only helper
+ * below just called gui_draw(). That was the 2026-10-30
+ * ghost fix - partial redraws back then never repainted
+ * what was underneath, so old menus/windows lingered.
+ * Now gui_draw_region repaints the full scene in correct
+ * z-order (gradient, rainbow, menu, icons, window,
+ * taskbar) but with gui_put/gui_fill clipped to the dirty
+ * rect, so only the changed pixels are written and
+ * nothing underneath can ghost. gui_draw() is still used
+ * for the first draw and background/accent/rainbow/icon
+ * changes, where the whole desktop really does change. */
+static int gui_last_win_x = 0, gui_last_win_y = 0;
+static int gui_last_win_w = 0, gui_last_win_h = 0;
+static int gui_last_win_valid = 0;
+static int gui_last_start_open = 0, gui_last_menu_open = 0;
+static void gui_draw_region(int x, int y, int w, int h)
+{
+    int x1, y1, need_cursor, start_changed, menu_changed;
+    if (!gui_ready) return;
+    if (x < 0) { w += x; x = 0; }
+    if (y < 0) { h += y; y = 0; }
+    if (x + w > (int)gui_w) w = (int)gui_w - x;
+    if (y + h > (int)gui_h) h = (int)gui_h - y;
+    if (w <= 0 || h <= 0) return;
+    x1 = x + w; y1 = y + h;
+    /* A click elsewhere can close the Start menu / dropdown
+     * while only asking for a window/content repaint; if
+     * either changed state, repaint its area too or it would
+     * ghost. Scene draw below updates the last-state bits,
+     * so the extra region calls do not recurse. */
+    start_changed = (gui_start_open != gui_last_start_open);
+    menu_changed = (gui_menu_open != gui_last_menu_open);
+    /* Erase the cursor first if this repaint touches it, or
+     * if it moved since its box was saved (Tab jump); the
+     * clipped scene then repaints underneath it. If the
+     * region does not touch the cursor, leave it alone. */
+    need_cursor = !gui_cursor_saved_valid;
+    if (gui_cursor_saved_valid &&
+        ((gui_cursor_saved_x < x1 && gui_cursor_saved_x + GUI_CUR_BOX > x &&
+          gui_cursor_saved_y < y1 && gui_cursor_saved_y + GUI_CUR_BOX > y) ||
+         gui_cursor_saved_x != gui_mx - 2 || gui_cursor_saved_y != gui_my - 2)) {
+        /* Erase the cursor by repainting its box from the
+         * CURRENT scene, not by restoring the saved box: the
+         * scene under it may have just changed (window closed
+         * or moved, menu/start closed, content ticked), and
+         * restoring would paint the old scene back as a ghost
+         * patch, including outside this region. */
+        int bx = gui_cursor_saved_x, by = gui_cursor_saved_y;
+        gui_cursor_saved_valid = 0;
+        gui_clip_on = 1;
+        gui_clip_x0 = bx < 0 ? 0 : bx;
+        gui_clip_y0 = by < 0 ? 0 : by;
+        gui_clip_x1 = bx + GUI_CUR_BOX > (int)gui_w ? (int)gui_w : bx + GUI_CUR_BOX;
+        gui_clip_y1 = by + GUI_CUR_BOX > (int)gui_h ? (int)gui_h : by + GUI_CUR_BOX;
+        if (gui_clip_x1 > gui_clip_x0 && gui_clip_y1 > gui_clip_y0)
+            gui_draw_scene();
+        gui_clip_on = 0;
+        need_cursor = 1;
+    }
+    gui_clip_on = 1;
+    gui_clip_x0 = x; gui_clip_y0 = y; gui_clip_x1 = x1; gui_clip_y1 = y1;
+    gui_draw_scene();
+    gui_clip_on = 0;
+    if (need_cursor ||
+        (gui_mx - 2 < x1 && gui_mx - 2 + GUI_CUR_BOX > x &&
+         gui_my - 2 < y1 && gui_my - 2 + GUI_CUR_BOX > y))
+        gui_draw_cursor();
+    if (start_changed) gui_draw_taskbar_only();
+    if (menu_changed) gui_draw_menu_only();
+}
+/* Union of the current window rect and the last drawn one,
+ * shadow included, so a shrink/move/snap/close repaints
+ * everywhere the window used to be as well as where it is. */
+static void gui_window_dirty_rect(int *x, int *y, int *w, int *h)
+{
+    int x0 = gui_win_x, y0 = gui_win_y;
+    int x1 = gui_win_x + gui_win_w + gui_s(4);
+    int y1 = gui_win_y + gui_win_h + gui_s(4);
+    if (gui_last_win_valid) {
+        if (gui_last_win_x < x0) x0 = gui_last_win_x;
+        if (gui_last_win_y < y0) y0 = gui_last_win_y;
+        if (gui_last_win_x + gui_last_win_w + gui_s(4) > x1)
+            x1 = gui_last_win_x + gui_last_win_w + gui_s(4);
+        if (gui_last_win_y + gui_last_win_h + gui_s(4) > y1)
+            y1 = gui_last_win_y + gui_last_win_h + gui_s(4);
+    }
+    *x = x0; *y = y0; *w = x1 - x0; *h = y1 - y0;
+}
 static void gui_draw_window_only(void)
 {
-    /* Refresh fix, 2026-10-30, bare-metal photo: partial redraws
-     * left ghosts - old menus, old windows, solid blue patches
-     * where the gradient should be, because they never repainted
-     * what was underneath. Now every window change does a full
-     * redraw in correct z-order: gradient, rainbow, menu, icons,
-     * window, taskbar, cursor. Slower per click, correct always.
-     * Mouse moves stay cursor-only in gui_move_to, so moving
-     * does not pay the full redraw cost. */
+    int x, y, w, h;
     if (!gui_ready) return;
-    gui_draw();
+    gui_window_dirty_rect(&x, &y, &w, &h);
+    gui_draw_region(x, y, w, h);
 }
 static void gui_draw_content_only(void)
 {
-    if (!gui_ready) return;
-    gui_draw();
+    /* Typing, game ticks, clock: only the window changed. */
+    gui_draw_window_only();
 }
 static void gui_draw_taskbar_only(void)
 {
+    int ty, mw, mx, mh, my;
     if (!gui_ready) return;
-    gui_draw();
+    ty = (int)gui_h - gui_taskbar_h;
+    mw = gui_s(320); mx = ((int)gui_w - mw) / 2;
+    mh = gui_s(300); my = ty - mh - gui_s(8);
+    /* Start menu area (open or just closed), then taskbar. */
+    gui_draw_region(mx - gui_s(8), my - gui_s(8), mw + gui_s(16), mh + gui_s(16));
+    gui_draw_region(0, ty, (int)gui_w, gui_taskbar_h);
 }
 static void gui_draw_close_window(void)
 {
     if (!gui_ready) return;
-    gui_draw();
+    gui_dragging = 0; gui_resizing = 0;
+    if (gui_last_win_valid)
+        gui_draw_region(gui_last_win_x, gui_last_win_y,
+                        gui_last_win_w + gui_s(4), gui_last_win_h + gui_s(4));
+    else
+        gui_draw_region(gui_win_x, gui_win_y,
+                        gui_win_w + gui_s(4), gui_win_h + gui_s(4));
+    gui_last_win_valid = 0;
 }
 static void gui_redraw_window_move(int ox,int oy,int ow,int oh)
 {
-    (void)ox; (void)oy; (void)ow; (void)oh;
+    /* One union region for old + new rect: two regions drew
+     * the cursor after the first, then erased/redrew it in
+     * the second - visible flicker on every drag packet, and
+     * twice the scene walk. */
+    int x0 = ox < gui_win_x ? ox : gui_win_x;
+    int y0 = oy < gui_win_y ? oy : gui_win_y;
+    int x1 = ox + ow > gui_win_x + gui_win_w ? ox + ow : gui_win_x + gui_win_w;
+    int y1 = oy + oh > gui_win_y + gui_win_h ? oy + oh : gui_win_y + gui_win_h;
     if (!gui_ready) return;
-    gui_draw();
+    gui_draw_region(x0, y0, x1 - x0 + gui_s(4), y1 - y0 + gui_s(4));
 }
 void gui_debug_clear(void)
 {
     if (!gui_ready) return;
+    gui_cursor_forget();
     gui_fill(0, 0, (int)gui_w, (int)gui_h, COL_DESKTOP);
 }
 void gui_debug_text(int x, int y, const char *s)
@@ -807,7 +1027,7 @@ void gui_debug_line(const char *s)
 void gui_init(uint64_t fb_base, uint32_t width, uint32_t height, uint32_t pitch)
 {
     if (!fb_base || width==0 || height==0) return;
-    gui_fb=(uint32_t*)(uintptr_t)fb_base; gui_w=width; gui_h=height; gui_pitch=pitch?pitch:width; gui_mx=(int)width/2; gui_my=(int)height/2; gui_ready=1; gui_cursor_saved_valid=0;
+    gui_fb=(uint32_t*)(uintptr_t)fb_base; gui_w=width; gui_h=height; gui_pitch=pitch?pitch:width; gui_mx=(int)width/2; gui_my=(int)height/2; gui_ready=1; gui_cursor_saved_valid=0; gui_cursor_erased=0; gui_clip_on=0; gui_last_win_valid=0; gui_last_start_open=0; gui_last_menu_open=0;
     if (width >= 3840) gui_font_px = 4; else if (width >= 2560) gui_font_px = 3; else if (width >= 800) gui_font_px = 2; else gui_font_px = 1;
     gui_taskbar_h = gui_s(48);
     gui_win_x = (int)width/4; gui_win_y = (int)height/6; gui_win_w = (int)width/2; gui_win_h = (int)height/2;
@@ -837,6 +1057,7 @@ static void gui_draw_menu_bar(void)
 {
     static const char *titles[5] = { "FILE","APPS","GAMES","SETTINGS","HELP" };
     int i, my = gui_s(76), mh = gui_s(32);
+    if (!gui_clip_intersects(0, my, (int)gui_w, mh + gui_s(292))) return;
     gui_fill(0, my, (int)gui_w, mh, COL_W11_TASK);
     for (i=0;i<5;i++) { int x=gui_s(gui_menu_x(i+1)); if (gui_menu_open==i+1) gui_fill_rounded(x, my+gui_s(2), gui_s(100), mh-gui_s(4), gui_s(8), COL_W11_ACCENT); gui_text(x+gui_s(10), my+gui_s(8), titles[i], COL_WHITE, COL_TRANSPARENT); }
     if (gui_menu_open) {
@@ -849,17 +1070,36 @@ static void gui_draw_menu_bar(void)
 static void gui_draw_menu_only(void)
 {
     if (!gui_ready) return;
-    gui_draw();
+    /* Menu bar plus the tallest dropdown (8 items) below it;
+     * the bar highlight and dropdown live inside this strip. */
+    gui_draw_region(0, gui_s(76), gui_s(680), gui_s(328));
 }
-void gui_draw(void)
+static void gui_draw_scene(void)
 {
     if (!gui_ready) return;
-    { int yy; uint32_t top = gui_bg_col, bot = gui_shade(gui_bg_col, 3, 5); for (yy=0; yy<(int)gui_h; yy+=gui_s(8)) { int tr=((top>>16)&255), tg=((top>>8)&255), tb=(top&255), br=((bot>>16)&255), bg=((bot>>8)&255), bb=(bot&255); int tt=yy*255/(int)gui_h; uint32_t c=((uint32_t)(tr+(br-tr)*tt/255)<<16)|((uint32_t)(tg+(bg-tg)*tt/255)<<8)|(uint32_t)(tb+(bb-tb)*tt/255); gui_fill(0, yy, (int)gui_w, gui_s(8), c); } }
+    { int yy, band = gui_s(8), y_start = 0, y_end = (int)gui_h;
+      uint32_t top = gui_bg_col, bot = gui_shade(gui_bg_col, 3, 5);
+      if (gui_clip_on) { y_start = (gui_clip_y0 / band) * band; y_end = gui_clip_y1; }
+      for (yy=y_start; yy<y_end; yy+=band) { int tr=((top>>16)&255), tg=((top>>8)&255), tb=(top&255), br=((bot>>16)&255), bg=((bot>>8)&255), bb=(bot&255); int tt=yy*255/(int)gui_h; uint32_t c=((uint32_t)(tr+(br-tr)*tt/255)<<16)|((uint32_t)(tg+(bg-tg)*tt/255)<<8)|(uint32_t)(tb+(bb-tb)*tt/255); gui_fill(0, yy, (int)gui_w, band, c); } }
     gui_text(gui_s(32),gui_s(32),"FISIXOS",COL_WHITE,COL_TRANSPARENT);
     if (gui_rainbow_on) gui_draw_rainbow_stripe(gui_s(52));
     if (gui_w > 900) gui_text((int)gui_w-gui_s(560),gui_s(32),"ARROWS MOVE ENTER CLICKS",COL_WHITE,COL_TRANSPARENT);
     gui_draw_menu_bar();
-    if (gui_desktop_icons_on) gui_draw_desktop_icons(); gui_draw_window(); gui_draw_taskbar(); gui_draw_cursor();
+    if (gui_desktop_icons_on) gui_draw_desktop_icons(); gui_draw_window(); gui_draw_taskbar();
+    if (gui_win_visible) {
+        gui_last_win_x = gui_win_x; gui_last_win_y = gui_win_y;
+        gui_last_win_w = gui_win_w; gui_last_win_h = gui_win_h;
+        gui_last_win_valid = 1;
+    }
+    gui_last_start_open = gui_start_open;
+    gui_last_menu_open = gui_menu_open;
+}
+void gui_draw(void)
+{
+    if (!gui_ready) return;
+    gui_clip_on = 0;
+    gui_draw_scene();
+    gui_draw_cursor();
 }
 void gui_show_boot_logo(void)
 {
@@ -876,6 +1116,7 @@ void gui_show_boot_logo(void)
      * the normal GUI over it. */
     int size, x0, y0, dx, dy;
     if (!gui_ready) return;
+    gui_cursor_forget();
     size = (int)gui_w / 6;
     if (size < 250) size = 250;
     if (size > 400) size = 400;
@@ -950,8 +1191,8 @@ void gui_trackball_move(int dx, int dy, int buttons)
     int left = buttons & 1, right = buttons & 2, back = buttons & 4, scroll = buttons & 8;
     if (scroll) {
         gui_scroll_accum += dy;
-        if (gui_scroll_accum <= -10) { gui_scroll_accum = 0; if (gui_mode == MODE_ALLAPPS) { gui_allapps_page++; if (gui_allapps_page * 5 >= 55) gui_allapps_page = 0; } gui_serial("[FisixOS] GUI_TRACKBALL_SCROLL\n"); gui_draw(); }
-        else if (gui_scroll_accum >= 10) { gui_scroll_accum = 0; if (gui_mode == MODE_ALLAPPS) { gui_allapps_page--; if (gui_allapps_page < 0) gui_allapps_page = 0; } gui_serial("[FisixOS] GUI_TRACKBALL_SCROLL\n"); gui_draw(); }
+        if (gui_scroll_accum <= -10) { gui_scroll_accum = 0; if (gui_mode == MODE_ALLAPPS && !lvgl_is_active()) { gui_allapps_page++; if (gui_allapps_page * 5 >= 55) gui_allapps_page = 0; gui_draw_content_only(); } gui_serial("[FisixOS] GUI_TRACKBALL_SCROLL\n"); }
+        else if (gui_scroll_accum >= 10) { gui_scroll_accum = 0; if (gui_mode == MODE_ALLAPPS && !lvgl_is_active()) { gui_allapps_page--; if (gui_allapps_page < 0) gui_allapps_page = 0; gui_draw_content_only(); } gui_serial("[FisixOS] GUI_TRACKBALL_SCROLL\n"); }
         gui_prev_left = 0; gui_prev_right = 0; gui_prev_back = 0;
         return;
     }
@@ -961,15 +1202,15 @@ void gui_trackball_move(int dx, int dy, int buttons)
     else { gui_prev_left = 0; gui_pointer_held = 0;
         gui_lvgl_feed_release();
     }
-    if (right && !gui_prev_right) {
-        if (gui_win_visible) gui_win_visible = 0;
-        else gui_start_open = !gui_start_open;
-        gui_serial("[FisixOS] GUI_TRACKBALL_RIGHT\n"); gui_draw();
+    if (right && !gui_prev_right && !lvgl_is_active()) {
+        gui_serial("[FisixOS] GUI_TRACKBALL_RIGHT\n");
+        if (gui_win_visible) { gui_win_visible = 0; gui_draw_close_window(); gui_lvgl_resume_if_suspended(); }
+        else { gui_start_open = !gui_start_open; gui_draw_taskbar_only(); }
     }
     gui_prev_right = right ? 1 : 0;
-    if (back && !gui_prev_back) {
-        if (gui_win_visible) gui_win_visible = 0;
-        gui_serial("[FisixOS] GUI_TRACKBALL_BACK\n"); gui_draw();
+    if (back && !gui_prev_back && !lvgl_is_active()) {
+        gui_serial("[FisixOS] GUI_TRACKBALL_BACK\n");
+        if (gui_win_visible) { gui_win_visible = 0; gui_draw_close_window(); gui_lvgl_resume_if_suspended(); }
     }
     gui_prev_back = back ? 1 : 0;
     /* No final gui_draw(): gui_mouse_move already moved the
@@ -1339,7 +1580,13 @@ void gui_mouse_click(int left_down)
     }
     /* Desktop icons, only if they are turned on */
     if (gui_desktop_icons_on) { for (i=0;i<15;i++) { int x=gui_s(16)+(i%4)*gui_s(120); int y=gui_s(120)+(i/4)*gui_s(110); if (gui_inside(gui_mx,gui_my,x,y,gui_s(64),gui_s(64))) { gui_open_app(gui_desktop[i]); gui_draw_window_only(); return; } } }
-    if (!gui_win_visible) return;
+    if (!gui_win_visible) {
+        /* Start menu was open and this click closed it, but no
+         * window/content repaint follows on this path, so the
+         * menu would stay painted as a ghost. */
+        if (gui_last_start_open && !gui_start_open) gui_draw_taskbar_only();
+        return;
+    }
     /* Drop a dragged / resized window first */
     if (gui_dragging) {
         gui_dragging=0;
@@ -1536,14 +1783,14 @@ int gui_poll_input(void)
         if (gui_e0_prefix) {
             int moved=0;
             gui_e0_prefix=0;
-            if (gui_mode==MODE_TERMINAL && byte==0x48) { gui_term_hist_up(); gui_draw_content_only(); }
-            else if (gui_mode==MODE_TERMINAL && byte==0x50) { gui_term_hist_down(); gui_draw_content_only(); }
-            else if (gui_mode==MODE_PONG && byte==0x48) { gui_pong_py-=16; if (gui_pong_py<0) gui_pong_py=0; gui_draw_content_only(); }
-            else if (gui_mode==MODE_PONG && byte==0x50) { gui_pong_py+=16; gui_draw_content_only(); }
-            else if (gui_mode==MODE_SNAKE && byte==0x48) { if (gui_snake_dir!=2) gui_snake_dir=0; }
-            else if (gui_mode==MODE_SNAKE && byte==0x50) { if (gui_snake_dir!=0) gui_snake_dir=2; }
-            else if (gui_mode==MODE_SNAKE && byte==0x4B) { if (gui_snake_dir!=1) gui_snake_dir=3; }
-            else if (gui_mode==MODE_SNAKE && byte==0x4D) { if (gui_snake_dir!=3) gui_snake_dir=1; }
+            if (!lvgl_is_active() && gui_mode==MODE_TERMINAL && byte==0x48) { gui_term_hist_up(); gui_draw_content_only(); }
+            else if (!lvgl_is_active() && gui_mode==MODE_TERMINAL && byte==0x50) { gui_term_hist_down(); gui_draw_content_only(); }
+            else if (!lvgl_is_active() && gui_mode==MODE_PONG && byte==0x48) { gui_pong_py-=16; if (gui_pong_py<0) gui_pong_py=0; gui_draw_content_only(); }
+            else if (!lvgl_is_active() && gui_mode==MODE_PONG && byte==0x50) { gui_pong_py+=16; gui_draw_content_only(); }
+            else if (!lvgl_is_active() && gui_mode==MODE_SNAKE && byte==0x48) { if (gui_snake_dir!=2) gui_snake_dir=0; }
+            else if (!lvgl_is_active() && gui_mode==MODE_SNAKE && byte==0x50) { if (gui_snake_dir!=0) gui_snake_dir=2; }
+            else if (!lvgl_is_active() && gui_mode==MODE_SNAKE && byte==0x4B) { if (gui_snake_dir!=1) gui_snake_dir=3; }
+            else if (!lvgl_is_active() && gui_mode==MODE_SNAKE && byte==0x4D) { if (gui_snake_dir!=3) gui_snake_dir=1; }
             else if (byte==0x48) { gui_mouse_move(0,-16); moved=1; }
             else if (byte==0x50) { gui_mouse_move(0,16); moved=1; }
             else if (byte==0x4B) { gui_mouse_move(-16,0); moved=1; }
@@ -1553,7 +1800,8 @@ int gui_poll_input(void)
             (void)moved;
             return 0;
         }
-        if (byte==0x01) { /* Esc: close menu, then window, not just log it. */
+        if (byte==0x01 && lvgl_is_active()) { /* Esc on the LVGL shell: old-GUI close paths would paint over it. */ }
+        else if (byte==0x01) { /* Esc: close menu, then window, not just log it. */
             if (gui_menu_open) { gui_menu_open=0; gui_draw_menu_only(); }
             else if (gui_start_open) { gui_start_open=0; gui_draw_taskbar_only(); }
             else if (gui_win_visible) { int was_pong=(gui_mode==MODE_PONG); gui_win_visible=0; if (was_pong) gui_snap_apply(0); gui_draw_close_window();
@@ -1561,12 +1809,18 @@ int gui_poll_input(void)
             }
             gui_serial("[FisixOS] GUI_KEY_ESC_CLOSE\n");
         }
-        else if (byte==0x0F) { /* Tab: jump to menu, then START, then taskbar. */
+        else if (byte==0x0F) { /* Tab: jump to menu, then START, then taskbar.
+             * Go through gui_move_to so the old cursor is erased
+             * and hover/LVGL feed stay consistent; setting mx/my
+             * directly and repainting only the menu strip left
+             * the taskbar hover and, on the LVGL shell, painted
+             * the old menu bar over the shell. */
+            int tx, ty2;
             gui_tab_idx++;
-            if (gui_tab_idx < 5) { gui_mx=gui_s(gui_menu_x(gui_tab_idx+1))+gui_s(50); gui_my=gui_s(92); }
-            else if (gui_tab_idx==5) { gui_mx=gui_s(60); gui_my=(int)gui_h-gui_s(20); }
-            else { gui_tab_idx=0; gui_mx=60; gui_my=92; }
-            gui_draw_menu_only();
+            if (gui_tab_idx < 5) { tx=gui_s(gui_menu_x(gui_tab_idx+1))+gui_s(50); ty2=gui_s(92); }
+            else if (gui_tab_idx==5) { tx=gui_s(60); ty2=(int)gui_h-gui_s(20); }
+            else { gui_tab_idx=0; tx=60; ty2=92; }
+            gui_move_to(tx, ty2);
         }
         else if (byte==0x1C) {
             /* Enter: click where the cursor is, unless the cursor is
@@ -1577,17 +1831,21 @@ int gui_poll_input(void)
             int over_x = gui_win_visible && gui_mx>=gui_win_x+gui_win_w-gui_s(36) && gui_mx<gui_win_x+gui_win_w-gui_s(12) && gui_my>=gui_win_y+gui_s(8) && gui_my<gui_win_y+gui_s(32);
             int in_win = gui_win_visible && gui_mx>=gui_win_x && gui_mx<gui_win_x+gui_win_w && gui_my>=gui_win_y && gui_my<gui_win_y+gui_win_h;
             int text_mode = (gui_mode==MODE_TERMINAL || gui_mode==MODE_CALC || gui_mode==MODE_NOTEPAD);
-            if (text_mode && in_win && !over_x) gui_key_enter();
+            if (!lvgl_is_active() && text_mode && in_win && !over_x) gui_key_enter();
             else { gui_prev_left=0; gui_mouse_click(1); gui_prev_left=0; }
         }
-        else if (byte==0x0E) { if (gui_mode==MODE_TERMINAL||gui_mode==MODE_CALC) { if (gui_input_len>0) gui_input[--gui_input_len]=0; gui_draw_content_only(); } else if (gui_mode==MODE_NOTEPAD) { if (gui_note_len>0) gui_note[--gui_note_len]=0; gui_draw_content_only(); } }
-        else { char c=gui_scancode_to_ascii(byte); if (c) gui_key_ascii(c); }
+        else if (byte==0x0E && !lvgl_is_active()) { if (gui_mode==MODE_TERMINAL||gui_mode==MODE_CALC) { if (gui_input_len>0) gui_input[--gui_input_len]=0; gui_draw_content_only(); } else if (gui_mode==MODE_NOTEPAD) { if (gui_note_len>0) gui_note[--gui_note_len]=0; gui_draw_content_only(); } }
+        else if (!lvgl_is_active()) { char c=gui_scancode_to_ascii(byte); if (c) gui_key_ascii(c); }
         return 0;
     }
 }
 void gui_tick(void)
 {
     gui_tick_count++;
+    /* Games/clock ticking under the LVGL shell (window closed
+     * back to the shell) used to repaint the old window region
+     * over the shell. Freeze while LVGL owns the screen. */
+    if (lvgl_is_active() || !gui_win_visible) return;
     if (gui_mode==MODE_PONG && gui_pong_started) {
         gui_pong_tick++;
         if (gui_pong_tick % 2000 == 0) {

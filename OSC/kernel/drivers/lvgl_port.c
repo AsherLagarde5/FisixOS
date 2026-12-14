@@ -34,6 +34,27 @@ static void lvgl_port_flush(lv_display_t *disp, const lv_area_t *area, uint8_t *
      * framebuffer instead — no driver, any resolution. */
     w = (uint32_t)(area->x2 - area->x1 + 1);
     h = (uint32_t)(area->y2 - area->y1 + 1);
+    /* Erase the gui cursor cleanly if this flush paints over
+     * it; gui_cursor_redraw_after_external() (tick/resume)
+     * redraws it over the new pixels with a fresh saved box.
+     * Without this the saved box went stale and the next mouse
+     * move restored a ghost patch over the shell. Flush area
+     * is logical coords; convert to native framebuffer coords. */
+    if (superscaling_active()) {
+        uint32_t lw = superscaling_logical_w(), lh = superscaling_logical_h();
+        int nx0 = (int)superscaling_offset_x() +
+            (lw ? (int)((uint32_t)area->x1 * superscaling_output_w() / lw) : area->x1);
+        int ny0 = (int)superscaling_offset_y() +
+            (lh ? (int)((uint32_t)area->y1 * superscaling_output_h() / lh) : area->y1);
+        int nx1 = (int)superscaling_offset_x() +
+            (lw ? (int)(((uint32_t)area->x2 + 1) * superscaling_output_w() / lw) : area->x2 + 1);
+        int ny1 = (int)superscaling_offset_y() +
+            (lh ? (int)(((uint32_t)area->y2 + 1) * superscaling_output_h() / lh) : area->y2 + 1);
+        gui_cursor_erase_for_external(nx0 - 2, ny0 - 2, nx1 - nx0 + 4, ny1 - ny0 + 4);
+    } else {
+        gui_cursor_erase_for_external(area->x1 - 2, area->y1 - 2,
+                                      (int)w + 4, (int)h + 4);
+    }
     if (superscaling_active())
         superscaling_scale_rect(lvgl_port_fb, lvgl_port_pitch,
                                 px_map, w,
@@ -122,6 +143,7 @@ void lvgl_port_resume(void)
     /* Force a full redraw of the Start screen over the old app. */
     if (lvgl_port_disp) lv_obj_invalidate(lv_screen_active());
     lv_timer_handler();
+    gui_cursor_redraw_after_external();
 }
 
 void lvgl_port_tick(void)
@@ -136,6 +158,7 @@ void lvgl_port_tick(void)
     if ((n % 40u) == 0) {
         lv_tick_inc(5);
         lv_timer_handler();
+        gui_cursor_redraw_after_external();
     }
 }
 
