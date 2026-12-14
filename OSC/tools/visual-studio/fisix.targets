@@ -1,0 +1,63 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  FisixOS custom build rule for Visual Studio 2026 / Visual Studio 2022.
+
+  Add a source file as a FisixApp item and it is built to a .fse through
+  fisix-gcc.bat (with MSVC-style diagnostics for the Error List) instead
+  of cl.exe:
+
+    <ItemGroup>
+      <FisixApp Include="..\..\apps\apitest.c" />
+    </ItemGroup>
+
+  Optional per-item metadata:
+    <OutputFile>path\to\custom.fse</OutputFile>
+    <AdditionalOptions>-DNAME=value -Ipath</AdditionalOptions>
+
+  ABI WARNING: MSVC cl.exe must NEVER compile .fse application code.
+  fse_main receives its fisix_api_t pointer in RDI (System V x86-64),
+  not RCX (Microsoft x64). See fisix.props and
+  OSC/docs/WINDOWS-COMPILE-TOOL.md.
+
+  Do not list the same source both as a FisixApp item and in a Makefile
+  project's NMakeBuildCommandLine; it would be built twice. The shipped
+  FisixHello project uses the Makefile command line for hello.c and does
+  not also declare it as a FisixApp item.
+
+  Status: written against the documented MSBuild / Visual C++ project
+  system, but not yet run inside a real Visual Studio installation.
+-->
+<Project ToolsVersion="4.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup>
+    <AvailableItemName Include="FisixApp">
+      <Targets>FisixBuildApps</Targets>
+    </AvailableItemName>
+  </ItemGroup>
+
+  <ItemDefinitionGroup>
+    <FisixApp>
+      <OutputFile>$(OutDir)%(Filename).fse</OutputFile>
+      <AdditionalOptions></AdditionalOptions>
+    </FisixApp>
+  </ItemDefinitionGroup>
+
+  <Target Name="FisixBuildApps"
+          BeforeTargets="Build"
+          Inputs="@(FisixApp)"
+          Outputs="@(FisixApp->'%(OutputFile)')">
+    <MakeDir Directories="$(OutDir)" Condition="'@(FisixApp)' != ''" />
+    <!--
+      One Exec per FisixApp item (batching on the item identity).
+      IgnoreExitCode is deliberately false so a failed compile fails
+      the Visual Studio build instead of reporting success.
+    -->
+    <Exec Condition="'@(FisixApp)' != ''"
+          Command="call &quot;$(FisixGccBat)&quot; &quot;%(FisixApp.FullPath)&quot; -o &quot;%(FisixApp.OutputFile)&quot; --diagnostics-format=msvc %(FisixApp.AdditionalOptions)"
+          IgnoreExitCode="false" />
+  </Target>
+
+  <Target Name="FisixCleanApps" BeforeTargets="Clean">
+    <Delete Files="@(FisixApp->'%(OutputFile)')"
+            Condition="'@(FisixApp)' != ''" />
+  </Target>
+</Project>

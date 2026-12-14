@@ -1,0 +1,145 @@
+{
+    // FisixOS .fse build tasks. Works in VS Code and in Antigravity IDE
+    // (a VS Code fork using the same .vscode task format).
+    // Open the repository root (the folder containing OSC/) as the workspace.
+    // Example: open OSC/apps/hello.c, then Ctrl+Shift+B.
+    // Never build .fse code with MSVC cl.exe: .fse entry uses the System V
+    // calling convention (api pointer in RDI), not Microsoft ABI (RCX).
+    "version": "2.0.0",
+    "tasks": [
+        {
+            "label": "FisixOS: Build .fse (current file)",
+            "detail": "Build the open C file to a .fse next to it via tools/fisix-gcc",
+            "type": "shell",
+            "command": "python3",
+            "args": [
+                "${workspaceFolder}/OSC/tools/fisix-gcc.py",
+                "${file}",
+                "-o",
+                "${fileDirname}/${fileBasenameNoExtension}.fse"
+            ],
+            "windows": {
+                "command": "${workspaceFolder}\\OSC\\tools\\fisix-gcc.bat",
+                "args": [
+                    "${file}",
+                    "-o",
+                    "${fileDirname}\\${fileBasenameNoExtension}.fse"
+                ]
+            },
+            "options": {
+                "cwd": "${workspaceFolder}/OSC"
+            },
+            "group": {
+                "kind": "build",
+                "isDefault": true
+            },
+            "presentation": {
+                "reveal": "always",
+                "panel": "shared",
+                "clear": true
+            },
+            "problemMatcher": {
+                "owner": "fisix-gcc",
+                "source": "fisix-gcc",
+                "fileLocation": ["absolute"],
+                "pattern": {
+                    "regexp": "^(.*):(\\d+):(\\d+):\\s+(fatal error|error|warning|note):\\s+(.*)$",
+                    "file": 1,
+                    "line": 2,
+                    "column": 3,
+                    "severity": 4,
+                    "message": 5
+                }
+            }
+        },
+        {
+            "label": "FisixOS: Build and Run .fse in Flame (current file)",
+            "detail": "Build the open C file, then run it in Flame (tools/flame)",
+            "type": "shell",
+            "command": "python3",
+            "args": [
+                "${workspaceFolder}/OSC/tools/fisix-gcc.py",
+                "${file}",
+                "-o",
+                "${fileDirname}/${fileBasenameNoExtension}.fse",
+                "--run"
+            ],
+            "windows": {
+                "command": "${workspaceFolder}\\OSC\\tools\\fisix-gcc.bat",
+                "args": [
+                    "${file}",
+                    "-o",
+                    "${fileDirname}\\${fileBasenameNoExtension}.fse",
+                    "--run"
+                ]
+            },
+            "options": {
+                "cwd": "${workspaceFolder}/OSC"
+            },
+            "group": "build",
+            "presentation": {
+                "reveal": "always",
+                "panel": "shared",
+                "clear": true
+            },
+            "problemMatcher": {
+                "owner": "fisix-gcc",
+                "source": "fisix-gcc",
+                "fileLocation": ["absolute"],
+                "pattern": {
+                    "regexp": "^(.*):(\\d+):(\\d+):\\s+(fatal error|error|warning|note):\\s+(.*)$",
+                    "file": 1,
+                    "line": 2,
+                    "column": 3,
+                    "severity": 4,
+                    "message": 5
+                }
+            }
+        },
+        {
+            "label": "FisixOS: Build Flame",
+            "detail": "Build the Flame .fse runner (MinGW-w64 gcc on Windows; MSVC cannot build it)",
+            "type": "shell",
+            "command": "sh",
+            "args": ["${workspaceFolder}/OSC/tools/flame/build.sh"],
+            "windows": {
+                "command": "${workspaceFolder}\\OSC\\tools\\flame\\build.bat",
+                "args": []
+            },
+            "options": {
+                "cwd": "${workspaceFolder}/OSC/tools/flame"
+            },
+            "group": "build",
+            "presentation": {
+                "reveal": "always",
+                "panel": "shared",
+                "clear": true
+            },
+            "problemMatcher": ["$gcc"]
+        },
+        {
+            "label": "FisixOS: Clean generated .fse files",
+            "detail": "Delete generated .fse outputs under OSC/apps (source only; .fse files are build artifacts)",
+            "type": "shell",
+            "command": "sh",
+            "args": ["-c", "rm -f \"$1\"/*.fse", "sh", "${workspaceFolder}/OSC/apps"],
+            "windows": {
+                "command": "powershell",
+                "args": [
+                    "-NoProfile",
+                    "-Command",
+                    "Remove-Item -Force -ErrorAction SilentlyContinue '${workspaceFolder}\\OSC\\apps\\*.fse'"
+                ]
+            },
+            "options": {
+                "cwd": "${workspaceFolder}"
+            },
+            "presentation": {
+                "reveal": "always",
+                "panel": "shared",
+                "clear": true
+            },
+            "problemMatcher": []
+        }
+    ]
+}

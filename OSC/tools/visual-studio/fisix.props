@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  FisixOS property sheet for Visual Studio 2026 / Visual Studio 2022.
+
+  ABI WARNING: MSVC cl.exe must NEVER compile .fse application code.
+  A .fse entry point is int fse_main(fisix_api_t *api) using the native
+  x86-64 System V calling convention: the API pointer arrives in RDI.
+  MSVC uses the Microsoft x64 calling convention: the first pointer
+  argument arrives in RCX. Code compiled by cl.exe would read the API
+  pointer from the wrong register and crash under FisixOS / Flame.
+  Visual Studio is used here only as an editor, build driver, and
+  launcher; the actual compile always goes through fisix-gcc.bat,
+  which selects a compiler that emits System V code in an ELF object.
+-->
+<Project ToolsVersion="4.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <PropertyGroup Label="UserMacros">
+    <!-- This file lives in OSC/tools/visual-studio/, so OSC/ is two levels up. -->
+    <FisixOscDir>$(MSBuildThisFileDirectory)..\..\</FisixOscDir>
+    <FisixGccBat>$(FisixOscDir)tools\fisix-gcc.bat</FisixGccBat>
+    <FisixFlameExe>$(FisixOscDir)tools\flame\flame.exe</FisixFlameExe>
+    <FisixIncludeDir>$(FisixOscDir)boot</FisixIncludeDir>
+    <FisixHelloSource>$(FisixOscDir)apps\hello.c</FisixHelloSource>
+  </PropertyGroup>
+  <PropertyGroup>
+    <!-- IntelliSense only. This does not make MSVC build .fse code. -->
+    <IncludePath>$(FisixIncludeDir);$(IncludePath)</IncludePath>
+    <NMakeIncludeSearchPath>$(FisixIncludeDir);$(NMakeIncludeSearchPath)</NMakeIncludeSearchPath>
+    <NMakePreprocessorDefinitions>__FISIXOS__;$(NMakePreprocessorDefinitions)</NMakePreprocessorDefinitions>
+  </PropertyGroup>
+</Project>

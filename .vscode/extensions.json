@@ -1,0 +1,10 @@
+{
+    // Recommended for FisixOS .fse development in VS Code / Antigravity IDE.
+    // ms-vscode.cpptools provides IntelliSense (c_cpp_properties.json),
+    // the $gcc problem matcher, and the cppdbg/gdb launch type used to
+    // debug the Flame host process. It does not make MSVC able to build
+    // .fse code; builds always go through tools/fisix-gcc.
+    "recommendations": [
+        "ms-vscode.cpptools"
+    ]
+}

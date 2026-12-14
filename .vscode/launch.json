@@ -1,0 +1,36 @@
+{
+    // Run/debug a .fse through Flame, the host .fse runner.
+    // Honest limits: this debugs the Flame host process (MinGW gdb via the
+    // C/C++ extension), not the .fse code as a native Windows program.
+    // A .fse is not a Windows executable and MSVC/cppvsdbg cannot run it.
+    // For a plain run with no debugger, use the task
+    // "FisixOS: Build and Run .fse in Flame (current file)".
+    // Build Flame first with the task "FisixOS: Build Flame".
+    "version": "0.2.0",
+    "configurations": [
+        {
+            "name": "FisixOS: Run .fse in Flame (debug Flame host)",
+            "type": "cppdbg",
+            "request": "launch",
+            "program": "${workspaceFolder}/OSC/tools/flame/flame",
+            "args": ["${fileDirname}/${fileBasenameNoExtension}.fse"],
+            "stopAtEntry": false,
+            "cwd": "${workspaceFolder}/OSC",
+            "environment": [],
+            "externalConsole": false,
+            "MIMode": "gdb",
+            "preLaunchTask": "FisixOS: Build .fse (current file)",
+            "windows": {
+                "program": "${workspaceFolder}\\OSC\\tools\\flame\\flame.exe",
+                "args": ["${fileDirname}\\${fileBasenameNoExtension}.fse"],
+                "miDebuggerPath": "gdb.exe"
+            },
+            "linux": {
+                "miDebuggerPath": "/usr/bin/gdb"
+            },
+            "osx": {
+                "miDebuggerPath": "gdb"
+            }
+        }
+    ]
+}

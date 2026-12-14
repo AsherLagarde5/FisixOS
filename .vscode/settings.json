@@ -1,0 +1,13 @@
+{
+    // Minimal FisixOS workspace settings. No theme or unrelated
+    // preferences are overridden.
+    "C_Cpp.default.includePath": [
+        "${workspaceFolder}/OSC/boot",
+        "${workspaceFolder}/OSC"
+    ],
+    "C_Cpp.default.intelliSenseMode": "gcc-x64",
+    "C_Cpp.default.cStandard": "c11",
+    "editor.tabSize": 4,
+    "editor.insertSpaces": true,
+    "files.eol": "\n"
+}

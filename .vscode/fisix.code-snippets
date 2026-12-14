@@ -1,0 +1,121 @@
+{
+    // FisixOS .fse snippets. Every api-> member below is a real member of
+    // fisix_api_t in OSC/boot/fse.h. There is no libc in a .fse program:
+    // the api table is the only way to talk to FisixOS.
+    "FisixOS fse_main skeleton": {
+        "prefix": "fse-main",
+        "scope": "c",
+        "description": "Minimal .fse program entry point (see OSC/apps/hello.c)",
+        "body": [
+            "/* ${1:app}.fse - FiSix Executable.",
+            " * Build: tools/fisix-gcc ${1:app}.c -o ${1:app}.fse",
+            " * No libc, only the Fisix API table. */",
+            "#include \"../boot/fse.h\"",
+            "",
+            "int fse_main(fisix_api_t *api)",
+            "{",
+            "    if (!api)",
+            "        return 1;",
+            "    api->print(\"$2\");",
+            "    api->print_newline();",
+            "    $0",
+            "    return 0;",
+            "}"
+        ]
+    },
+    "FisixOS api print": {
+        "prefix": "fse-print",
+        "scope": "c",
+        "description": "api->print + api->print_newline",
+        "body": [
+            "api->print(\"$1\");",
+            "api->print_newline();",
+            "$0"
+        ]
+    },
+    "FisixOS api print_u64": {
+        "prefix": "fse-print-u64",
+        "scope": "c",
+        "description": "api->print_u64(value)",
+        "body": [
+            "api->print_u64($1);",
+            "api->print_newline();",
+            "$0"
+        ]
+    },
+    "FisixOS api read_key (blocking)": {
+        "prefix": "fse-read-key",
+        "scope": "c",
+        "description": "api->read_key() - blocks until a key is pressed",
+        "body": [
+            "int ${1:key} = api->read_key();",
+            "$0"
+        ]
+    },
+    "FisixOS api poll_key loop": {
+        "prefix": "fse-poll-key",
+        "scope": "c",
+        "description": "api->poll_key() + api->sleep_ms() real-time loop (poll_key returns -1 when no key is waiting)",
+        "body": [
+            "for (;;) {",
+            "    int ${1:key} = api->poll_key();",
+            "    if (${1:key} == ${2:27}) /* Esc */",
+            "        break;",
+            "    if (${1:key} >= 0) {",
+            "        $0",
+            "    }",
+            "    api->sleep_ms(${3:10});",
+            "}"
+        ]
+    },
+    "FisixOS api sleep_ms": {
+        "prefix": "fse-sleep",
+        "scope": "c",
+        "description": "api->sleep_ms(ms)",
+        "body": [
+            "api->sleep_ms(${1:100});",
+            "$0"
+        ]
+    },
+    "FisixOS api file_read": {
+        "prefix": "fse-file-read",
+        "scope": "c",
+        "description": "api->file_read(path, buf, buf_size) - returns bytes read or -1",
+        "body": [
+            "char ${1:buf}[${2:512}];",
+            "int ${3:n} = api->file_read(\"${4:hello.txt}\", ${1:buf}, sizeof(${1:buf}));",
+            "if (${3:n} >= 0) {",
+            "    $0",
+            "}"
+        ]
+    },
+    "FisixOS api file_write": {
+        "prefix": "fse-file-write",
+        "scope": "c",
+        "description": "api->file_write(path, buf, len) - returns 0 on success, -1 on failure",
+        "body": [
+            "const char ${1:text}[] = \"$2\";",
+            "int ${3:rc} = api->file_write(\"${4:hello.txt}\", ${1:text}, sizeof(${1:text}) - 1);",
+            "$0"
+        ]
+    },
+    "FisixOS api clear_screen": {
+        "prefix": "fse-clear",
+        "scope": "c",
+        "description": "api->clear_screen()",
+        "body": [
+            "api->clear_screen();",
+            "$0"
+        ]
+    },
+    "FisixOS api get_time": {
+        "prefix": "fse-get-time",
+        "scope": "c",
+        "description": "api->get_time(&year, &month, &day, &hour, &minute, &second)",
+        "body": [
+            "unsigned int ${1:year}, ${2:month}, ${3:day}, ${4:hour}, ${5:minute}, ${6:second};",
+            "api->get_time(&${1:year}, &${2:month}, &${3:day}, &${4:hour}, &${5:minute}, &${6:second});",
+            "$0"
+        ]
+    }
+}

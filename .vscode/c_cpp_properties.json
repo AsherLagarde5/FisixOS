@@ -1,0 +1,30 @@
+{
+    // IntelliSense only. This does not build anything: .fse builds go
+    // through OSC/tools/fisix-gcc.bat / .ps1 / .py (see tasks.json).
+    // intelliSenseMode is gcc-x64 on purpose: .fse code targets the
+    // System V calling convention (api pointer in RDI). Do not switch
+    // this to an MSVC mode and do not compile .fse code with cl.exe;
+    // Microsoft ABI passes the first argument in RCX and the resulting
+    // code will crash under FisixOS/Flame.
+    // compilerPath below is a placeholder: point it at your MinGW-w64
+    // gcc.exe or clang.exe on Windows (for example
+    // "C:/msys64/mingw64/bin/gcc.exe"), or your system gcc/clang on
+    // Linux/macOS, so IntelliSense matches the compiler fisix-gcc uses.
+    "configurations": [
+        {
+            "name": "FisixOS .fse (freestanding, System V)",
+            "includePath": [
+                "${workspaceFolder}/OSC/boot",
+                "${workspaceFolder}/OSC"
+            ],
+            "defines": [
+                "FISIX_FSE=1"
+            ],
+            "compilerPath": "gcc",
+            "cStandard": "c11",
+            "cppStandard": "c++17",
+            "intelliSenseMode": "gcc-x64"
+        }
+    ],
+    "version": 4
+}

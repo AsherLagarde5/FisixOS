@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project ToolsVersion="4.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup>
+    <Filter Include="FisixOS Apps">
+      <UniqueIdentifier>{41359D45-B9AD-4F83-BF1A-383A6E7FCF51}</UniqueIdentifier>
+      <Extensions>c;h</Extensions>
+    </Filter>
+    <Filter Include="FisixOS Build">
+      <UniqueIdentifier>{73CAF5AC-0959-4C86-9A1E-6B6B140695B3}</UniqueIdentifier>
+      <Extensions>props;targets</Extensions>
+    </Filter>
+    <Filter Include="Docs">
+      <UniqueIdentifier>{49265B91-389E-4692-AE0D-A7552BD61DA3}</UniqueIdentifier>
+      <Extensions>md</Extensions>
+    </Filter>
+  </ItemGroup>
+  <ItemGroup>
+    <None Include="..\..\apps\hello.c">
+      <Filter>FisixOS Apps</Filter>
+    </None>
+    <None Include="fisix.props">
+      <Filter>FisixOS Build</Filter>
+    </None>
+    <None Include="fisix.targets">
+      <Filter>FisixOS Build</Filter>
+    </None>
+    <None Include="..\..\docs\WINDOWS-COMPILE-TOOL.md">
+      <Filter>Docs</Filter>
+    </None>
+  </ItemGroup>
+</Project>

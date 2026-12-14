@@ -1,0 +1,131 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  FisixHello: a Visual Studio Makefile project that builds
+  OSC/apps/hello.c to a .fse through OSC/tools/fisix-gcc.bat.
+
+  There is no Visual Studio 2024 major release. The sequence is
+  Visual Studio 2022, then Visual Studio 2026. This project is kept
+  in Visual Studio 2022 format so it opens in both; Visual Studio
+  2026 supports projects from earlier versions.
+
+  PlatformToolset is v143 (the Visual Studio 2022 toolset) on purpose,
+  for that compatibility. Visual Studio 2026's own toolset is v145.
+  The toolset value does not compile the .fse here: this is a Makefile
+  project, so Build / Rebuild / Clean run the NMake command lines
+  below, which call fisix-gcc.bat. If Visual Studio offers to retarget
+  the project to v145, either choice is fine for the .fse build.
+
+  ABI WARNING: MSVC cl.exe must NEVER compile .fse application code.
+  fse_main receives its fisix_api_t pointer in RDI (System V x86-64),
+  not RCX (Microsoft x64). A cl.exe build would read the API pointer
+  from the wrong register and crash. That is why hello.c is listed as
+  a None item below, not a compile item, and why every build command goes
+  through fisix-gcc.bat.
+
+  F5 launches Flame (OSC/tools/flame/flame.exe) with the built .fse.
+  Flame must be built first (see OSC/tools/flame/build.bat); this
+  project does not build Flame itself. F5 is a run launch, not
+  source-level debugging of the .fse inside Flame.
+
+  Status: written against the documented MSBuild / Visual C++ project
+  system, but not yet run inside a real Visual Studio installation.
+-->
+<Project DefaultTargets="Build" ToolsVersion="17.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup Label="ProjectConfigurations">
+    <ProjectConfiguration Include="Debug|x64">
+      <Configuration>Debug</Configuration>
+      <Platform>x64</Platform>
+    </ProjectConfiguration>
+    <ProjectConfiguration Include="Release|x64">
+      <Configuration>Release</Configuration>
+      <Platform>x64</Platform>
+    </ProjectConfiguration>
+  </ItemGroup>
+
+  <PropertyGroup Label="Globals">
+    <VCProjectVersion>17.0</VCProjectVersion>
+    <Keyword>MakeFileProj</Keyword>
+    <ProjectGuid>{4E3B05D2-3ADE-4D88-85E2-3F5447785B88}</ProjectGuid>
+    <RootNamespace>FisixHello</RootNamespace>
+    <WindowsTargetPlatformVersion>10.0</WindowsTargetPlatformVersion>
+  </PropertyGroup>
+
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
+
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'" Label="Configuration">
+    <ConfigurationType>Makefile</ConfigurationType>
+    <UseDebugLibraries>true</UseDebugLibraries>
+    <!-- v143 = Visual Studio 2022 toolset; see the header comment. -->
+    <PlatformToolset>v143</PlatformToolset>
+    <CharacterSet>Unicode</CharacterSet>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'" Label="Configuration">
+    <ConfigurationType>Makefile</ConfigurationType>
+    <UseDebugLibraries>false</UseDebugLibraries>
+    <!-- v143 = Visual Studio 2022 toolset; see the header comment. -->
+    <PlatformToolset>v143</PlatformToolset>
+    <CharacterSet>Unicode</CharacterSet>
+  </PropertyGroup>
+
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
+
+  <ImportGroup Label="ExtensionSettings">
+  </ImportGroup>
+
+  <ImportGroup Label="PropertySheets">
+    <Import Project="$(MSBuildProjectDirectory)\fisix.props" />
+  </ImportGroup>
+
+  <PropertyGroup Label="UserMacros">
+  </PropertyGroup>
+
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">
+    <OutDir>$(ProjectDir)bin\Debug\</OutDir>
+    <IntDir>$(ProjectDir)obj\Debug\</IntDir>
+    <NMakeBuildCommandLine>if not exist "$(OutDir)" mkdir "$(OutDir)" &amp;&amp; call "$(FisixGccBat)" "$(FisixHelloSource)" -o "$(OutDir)hello.fse" --diagnostics-format=msvc</NMakeBuildCommandLine>
+    <NMakeReBuildCommandLine>if exist "$(OutDir)hello.fse" del /q "$(OutDir)hello.fse" &amp; if not exist "$(OutDir)" mkdir "$(OutDir)" &amp;&amp; call "$(FisixGccBat)" "$(FisixHelloSource)" -o "$(OutDir)hello.fse" --diagnostics-format=msvc</NMakeReBuildCommandLine>
+    <NMakeCleanCommandLine>if exist "$(OutDir)hello.fse" del /q "$(OutDir)hello.fse"</NMakeCleanCommandLine>
+    <NMakeOutput>$(OutDir)hello.fse</NMakeOutput>
+    <NMakePreprocessorDefinitions>__FISIXOS__;_DEBUG;$(NMakePreprocessorDefinitions)</NMakePreprocessorDefinitions>
+    <NMakeIncludeSearchPath>$(FisixIncludeDir);$(NMakeIncludeSearchPath)</NMakeIncludeSearchPath>
+    <LocalDebuggerCommand>$(FisixFlameExe)</LocalDebuggerCommand>
+    <LocalDebuggerCommandArguments>"$(OutDir)hello.fse"</LocalDebuggerCommandArguments>
+    <LocalDebuggerWorkingDirectory>$(ProjectDir)</LocalDebuggerWorkingDirectory>
+    <DebuggerFlavor>WindowsLocalDebugger</DebuggerFlavor>
+  </PropertyGroup>
+
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'">
+    <OutDir>$(ProjectDir)bin\Release\</OutDir>
+    <IntDir>$(ProjectDir)obj\Release\</IntDir>
+    <NMakeBuildCommandLine>if not exist "$(OutDir)" mkdir "$(OutDir)" &amp;&amp; call "$(FisixGccBat)" "$(FisixHelloSource)" -o "$(OutDir)hello.fse" -O2 --diagnostics-format=msvc</NMakeBuildCommandLine>
+    <NMakeReBuildCommandLine>if exist "$(OutDir)hello.fse" del /q "$(OutDir)hello.fse" &amp; if not exist "$(OutDir)" mkdir "$(OutDir)" &amp;&amp; call "$(FisixGccBat)" "$(FisixHelloSource)" -o "$(OutDir)hello.fse" -O2 --diagnostics-format=msvc</NMakeReBuildCommandLine>
+    <NMakeCleanCommandLine>if exist "$(OutDir)hello.fse" del /q "$(OutDir)hello.fse"</NMakeCleanCommandLine>
+    <NMakeOutput>$(OutDir)hello.fse</NMakeOutput>
+    <NMakePreprocessorDefinitions>__FISIXOS__;NDEBUG;$(NMakePreprocessorDefinitions)</NMakePreprocessorDefinitions>
+    <NMakeIncludeSearchPath>$(FisixIncludeDir);$(NMakeIncludeSearchPath)</NMakeIncludeSearchPath>
+    <LocalDebuggerCommand>$(FisixFlameExe)</LocalDebuggerCommand>
+    <LocalDebuggerCommandArguments>"$(OutDir)hello.fse"</LocalDebuggerCommandArguments>
+    <LocalDebuggerWorkingDirectory>$(ProjectDir)</LocalDebuggerWorkingDirectory>
+    <DebuggerFlavor>WindowsLocalDebugger</DebuggerFlavor>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!--
+      None, not a compile item: cl.exe must never compile .fse code (see the
+      ABI warning in the header). The file is listed so it shows in
+      Solution Explorer and opens for editing with IntelliSense include
+      paths from fisix.props. The build itself is the NMake command
+      line above.
+    -->
+    <None Include="..\..\apps\hello.c" />
+    <None Include="fisix.props" />
+    <None Include="fisix.targets" />
+    <None Include="..\..\docs\WINDOWS-COMPILE-TOOL.md" />
+  </ItemGroup>
+
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+
+  <ImportGroup Label="ExtensionTargets">
+    <Import Project="$(MSBuildProjectDirectory)\fisix.targets" />
+  </ImportGroup>
+</Project>
