@@ -418,7 +418,7 @@ void kernel_startup(const kernel_boot_info_t *boot_info)
     }
     fb_stage("DRIVERS APIC PCI");
     touchscreen_init();
-    debug_print("[FisixOS] driver: touchscreen = USB HID digitizer via xHCI when present; laptop HID-over-I2C still needs an I2C bus driver\n");
+    debug_print("[FisixOS] driver: touchscreen = USB HID digitizer via xHCI when present, plus laptop HID-over-I2C digitizers probed below\n");
 
     /* Latitude 5420 boot drivers. */
     debug_print("[FisixOS] boot: acpi_available = ");
@@ -618,26 +618,50 @@ void kernel_startup(const kernel_boot_info_t *boot_info)
     }
 
     {
-        /* Generic I2C HID, 2026-10-30: built-in laptop trackpads
-         * and touchscreens, not USB, not PS/2. Bounded probe:
-         * if no I2C HID device is found, this just logs and the
-         * kernel continues with PS/2 / USB / keyboard. */
-        i2c_hid_info_t ii;
+        /* Generic I2C HID, multi-device since 2026-12-14:
+         * built-in laptop touchpads AND touchscreens stay live
+         * at the same time (Latitude 5410/5420/5430/5440, HP
+         * Spectre x360), not USB, not PS/2. Bounded probe: if
+         * no I2C HID device is found, this just logs and the
+         * kernel continues with PS/2 / USB / keyboard. Every
+         * device found gets its own boot-log line so a
+         * bare-metal log identifies each panel. */
+        int di, ndev;
         fb_stage("I2C HID PROBE");
-        if (i2c_hid_init(&ii)) {
-            debug_print("[FisixOS] boot: I2C HID OK, vendor ");
-            debug_print_hex16(ii.vendor_id);
-            debug_print(", product ");
-            debug_print_hex16(ii.product_id);
-            debug_print(", slave ");
-            debug_print_u32(ii.slave_addr);
-            debug_print(", kind ");
-            debug_print_u32((uint32_t)ii.kind);
-            debug_print(", max ");
-            debug_print_u32(ii.logical_max_x);
-            debug_print("x");
-            debug_print_u32(ii.logical_max_y);
-            debug_print("\n");
+        if (i2c_hid_init(0)) {
+            ndev = i2c_hid_device_count();
+            for (di = 0; di < ndev; di++) {
+                i2c_hid_info_t ii;
+                if (!i2c_hid_device_info(di, &ii)) continue;
+                debug_print("[FisixOS] boot: I2C HID dev ");
+                debug_print_u32((uint32_t)di);
+                debug_print(" OK, vendor ");
+                debug_print_hex16(ii.vendor_id);
+                debug_print(", product ");
+                debug_print_hex16(ii.product_id);
+                debug_print(", slave ");
+                debug_print_u32(ii.slave_addr);
+                debug_print(", kind ");
+                debug_print_u32((uint32_t)ii.kind);
+                debug_print(ii.kind == I2C_HID_KIND_TOUCHSCREEN
+                                ? " (touchscreen)"
+                            : ii.kind == I2C_HID_KIND_TOUCHPAD
+                                ? " (touchpad)"
+                            : ii.kind == I2C_HID_KIND_TABLET
+                                ? " (tablet/pen)"
+                                : " (relative)");
+                debug_print(", max ");
+                debug_print_u32(ii.logical_max_x);
+                debug_print("x");
+                debug_print_u32(ii.logical_max_y);
+                debug_print(", contacts ");
+                debug_print_u32((uint32_t)ii.num_contacts);
+                debug_print(", power ");
+                debug_print_u32((uint32_t)ii.power_ok);
+                debug_print(", reset ");
+                debug_print_u32((uint32_t)ii.reset_ok);
+                debug_print("\n");
+            }
             g_i2c_ready = 1;
         } else {
             debug_print("[FisixOS] boot: I2C HID not found (no Serial IO I2C HID device, or probe failed - keyboard/USB still work)\n");
@@ -702,8 +726,8 @@ void kernel_startup(const kernel_boot_info_t *boot_info)
                             if (rep.len >= 5) {
                                 uint32_t mx = rep.logical_max_x ? rep.logical_max_x : 32767;
                                 uint32_t my = rep.logical_max_y ? rep.logical_max_y : 32767;
-                                int sx = (int)((uint32_t)rep.abs_x * gui_width() / mx);
-                                int sy = (int)((uint32_t)rep.abs_y * gui_height() / my);
+                                int sx = touchscreen_scale_axis(rep.abs_x, 0, (int32_t)mx, gui_width());
+                                int sy = touchscreen_scale_axis(rep.abs_y, 0, (int32_t)my, gui_height());
                                 if (sx == 0 && sy == 0 && !rep.down && !tablet_zero_seen) { tablet_zero_seen = 1; }
                                 else {
                                     tablet_zero_seen = 0;
@@ -715,17 +739,23 @@ void kernel_startup(const kernel_boot_info_t *boot_info)
                     }
                 }
                 if (g_i2c_ready) {
-                    i2c_hid_report_t irep;
-                    if (i2c_hid_poll(&irep) > 0) {
-                        if (irep.kind == 1) {
+                    /* Poll every I2C HID device: touchpad and
+                       touchscreen are both live, neither starves
+                       the other. Absolute reports go through the
+                       touch layer, which owns primary-contact
+                       selection, framebuffer scaling and clean
+                       down/up edges into gui_touch_set. */
+                    int di, ndev = i2c_hid_device_count();
+                    for (di = 0; di < ndev; di++) {
+                        i2c_hid_report_t irep;
+                        if (i2c_hid_poll_device(di, &irep) <= 0)
+                            continue;
+                        if (irep.kind == I2C_HID_KIND_RELATIVE) {
                             gui_usb_move(irep.dx, irep.dy, irep.buttons);
                         } else {
-                            uint32_t mx = irep.logical_max_x ? irep.logical_max_x : 32767;
-                            uint32_t my = irep.logical_max_y ? irep.logical_max_y : 32767;
-                            int sx = (int)((uint32_t)irep.abs_x * gui_width() / mx);
-                            int sy = (int)((uint32_t)irep.abs_y * gui_height() / my);
-                            touchscreen_update_absolute(sx, sy, irep.down);
-                            gui_touch_set(sx, sy, irep.down);
+                            touchscreen_dispatch_i2c(di, &irep,
+                                                     gui_width(),
+                                                     gui_height());
                         }
                     }
                 }
