@@ -253,7 +253,16 @@ run-iso: iso $(QEMU_TEST_DISK) fresh-vars
 #   installed-only bootloader + kernel + clipong.fse only.
 #   Images are build artifacts, never pushed to GitHub.
 # make host-tests: classifier/microkernel/installer host tests.
-.PHONY: bootloader multiboot-bootloader install-image host-tests help
+.PHONY: bootloader multiboot-bootloader install-image host-tests help default
+# make default / ./build default: ISO with the default flags
+# (lbae/default-flags.conf): LBAE Linux-based environment
+# (Debian-derived) with KDE Plasma preinstalled, proot, apt,
+# full Linux CLI, FisixOS tools on top, installer in the boot
+# menu. Rootfs/ISO payloads are build artifacts, never pushed.
+# Needs root for debootstrap/chroot. See docs/LBAE.md.
+default: iso
+	python3 lbae/build_default.py
+
 bootloader: $(EFI_BIN)
 	@echo "Normal FisixOS bootloader: $(EFI_BIN)"
 
@@ -301,6 +310,7 @@ help:
 	@echo "make host-tests   bootloader classifier/microkernel/installer tests"
 	@echo "make kernel       kernel.bin"
 	@echo "make iso          bootable ISO with installer images"
+	@echo "make default      default-flags ISO: LBAE Debian-based env + KDE Plasma + installer (./build default)"
 	@echo "See docs/BOOTLOADER.md"
 
 clean:

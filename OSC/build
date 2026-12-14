@@ -1,0 +1,24 @@
+#!/bin/sh
+# FisixOS build entry point.
+#   ./build default   ISO with the default flags: LBAE Linux-based
+#                     environment (Debian-derived), KDE Plasma
+#                     preinstalled, installer in the boot menu.
+#                     Flags live in lbae/default-flags.conf.
+#   ./build iso       plain FisixOS ISO (no LBAE payload)
+#   ./build kernel    kernel.bin only
+set -eu
+cd "$(dirname "$0")"
+case "${1:-}" in
+    default)
+        shift
+        case " $* " in *" --dry-run "*) ;; *) make iso ;; esac
+        exec python3 lbae/build_default.py "$@"
+        ;;
+    iso|kernel|bootloader|multiboot-bootloader|host-tests)
+        exec make "$@"
+        ;;
+    *)
+        echo "usage: ./build default|iso|kernel|bootloader|host-tests" >&2
+        exit 2
+        ;;
+esac

@@ -19,7 +19,7 @@ MKDCDISC ?= $(HOME)/workspace/toolchain-dreamcast/mkdcdisc/builddir/mkdcdisc
 # DEATH_ENABLED = 1, then run `make death` again.
 DEATH_ENABLED ?= 0
 
-.PHONY: all iso gba dc clean death help
+.PHONY: all iso gba dc clean death help default
 
 all: iso gba dc
 
@@ -28,6 +28,11 @@ all: iso gba dc
 # Existing output: $(PC_DIR)/FisixOS.iso (4.6 MB, 2026-10-26).
 iso:
 	$(MAKE) -C $(PC_DIR) iso
+
+# Default-flags ISO: LBAE Debian-based environment + KDE Plasma
+# preinstalled + installer in boot menu (OSC/lbae/default-flags.conf).
+default:
+	$(MAKE) -C $(PC_DIR) default
 
 # GBA ROM — delegates to `all: fisixgba.gba` in fisixgba/Makefile
 # (arm-none-eabi-gcc, ARM7TDMI, linker.ld, fixup.py).
