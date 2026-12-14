@@ -23,9 +23,20 @@ EXTRA_CFLAGS ?=
 # FISIX_NO_DOS_SUPPORT=1: drop Caramel DOS emulation (caramel.c
 #   has no callers outside itself, so it is simply not compiled).
 # FISIX_NO_INTERNET_DRIVER=1: drop the e1000 driver + net.c.
+# FISIX_LBAE=1: build the Linux Based Advanced Environment
+#   (kernel/drivers/lbae.c): Debian .deb environment on the
+#   existing deb.c path with KDE Plasma as the default desktop
+#   session definition. Default off; the base build does not
+#   compile or depend on lbae.c at all. Plasma does not run
+#   yet -- the session falls back to the LVGL desktop with the
+#   blocker logged. See docs/LBAE.md.
 FISIX_NO_LINUX_SUPPORT ?= 0
 FISIX_NO_DOS_SUPPORT ?= 0
 FISIX_NO_INTERNET_DRIVER ?= 0
+FISIX_LBAE ?= 0
+ifeq ($(FISIX_LBAE),1)
+CFLAGS += -DFISIX_LBAE=1
+endif
 # ISO volume label: "FISIXOS" normally, "REBOUND" for --mobile.
 ISO_LABEL ?= FISIXOS
 
@@ -57,6 +68,11 @@ KERNEL_C_SRCS := $(filter-out %/caramel.c,$(KERNEL_C_SRCS))
 endif
 ifeq ($(FISIX_NO_INTERNET_DRIVER),1)
 KERNEL_C_SRCS := $(filter-out %/e1000.c %/net.c,$(KERNEL_C_SRCS))
+endif
+# LBAE is opt-in: without FISIX_LBAE=1 its module is not
+# compiled and the base build has no dependency on it.
+ifneq ($(FISIX_LBAE),1)
+KERNEL_C_SRCS := $(filter-out %/lbae.c,$(KERNEL_C_SRCS))
 endif
 KERNEL_OBJS     := $(KERNEL_C_SRCS:.c=.o) $(KERNEL_ASM_SRCS:.S=.o) $(LVGL_OBJS)
 KERNEL_RUNTIME_OBJS := $(filter-out kernel/drivers/eosfs.o kernel/drivers/accounts.o,$(KERNEL_OBJS))

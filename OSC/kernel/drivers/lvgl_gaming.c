@@ -8,6 +8,9 @@
 #include "lvgl_port.h"
 #include "lvgl_apps.h"
 #include "gui.h"
+#ifdef FISIX_LBAE
+#include "lbae.h"
+#endif
 
 #include "lvgl.h"
 
@@ -36,6 +39,14 @@ static void gaming_do_action(gaming_action_t action)
     const gaming_tile_t *tile;
     if (action == GAMING_ACTION_EXIT) {
         lvgl_gaming_hide();
+#ifdef FISIX_LBAE
+        /* Gaming mode is the handheld entry point; exiting it
+           enters the desktop session. With LBAE built in that
+           is the LBAE session (KDE Plasma default, LVGL
+           fallback with the blocker logged); without LBAE the
+           normal LVGL desktop underneath is simply revealed. */
+        lbae_enter_desktop_session("gaming-exit");
+#endif
         return;
     }
     if (action != GAMING_ACTION_LAUNCH) {

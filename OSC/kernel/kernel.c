@@ -34,6 +34,9 @@
 #include "drivers/amd.h"
 #include "drivers/lvgl_gaming.h"
 #include "drivers/gaming_mode.h"
+#ifdef FISIX_LBAE
+#include "drivers/lbae.h"
+#endif
 
 /* Serial debug output on COM1 (0x3F8), for early kernel bring-up. */
 static void debug_outb(uint16_t port, uint8_t value) {
@@ -810,9 +813,24 @@ void kernel_startup(const kernel_boot_info_t *boot_info)
             lvgl_win8_init();
             lvgl_win8_show();
             debug_print("[FisixOS] GUI_START LVGL GNOME-style shell drawn\n");
+#ifdef FISIX_LBAE
+            /* LBAE (docs/LBAE.md): KDE Plasma is the default
+               desktop session definition; entering the desktop
+               attempts it first and falls back to this LVGL
+               desktop with the blocker logged. On Z-series
+               handhelds Gaming mode is still the entry point
+               and the LBAE desktop session is entered when
+               Gaming mode exits (lvgl_gaming.c). */
+            lbae_set_logger(debug_print);
+            lbae_init();
+#endif
             if (gaming_should_auto_enter(g_zchip)) {
                 lvgl_gaming_show(g_zchip);
                 debug_print("[FisixOS] GUI_START GAMING MODE (Z-series auto-enter)\n");
+#ifdef FISIX_LBAE
+            } else {
+                lbae_enter_desktop_session("boot");
+#endif
             }
 #endif
             while (1) {
