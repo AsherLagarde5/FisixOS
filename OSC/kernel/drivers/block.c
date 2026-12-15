@@ -53,6 +53,12 @@ int block_write_bytes(const fisix_block_dev_t *dev, uint64_t byte_off, const uin
         if (skip==0 && take==(size_t)ss) {
             if (dev->write(dev->ctx, s, 1, buf + (sec_off + skip - byte_off))!=0) return -1;
         } else {
+            /* Partial-sector write is read-modify-write, so it needs
+             * dev->read even though the entry check above only
+             * requires dev->write. A write-only backend (read == NULL)
+             * can still serve full-sector writes; fail cleanly here
+             * instead of calling through a NULL pointer. */
+            if (!dev->read) return -1;
             if (dev->read(dev->ctx, s, 1, sec)!=0) return -1;
             for (i=0;i<take;i++) sec[skip+i] = buf[(sec_off + skip - byte_off)+i];
             if (dev->write(dev->ctx, s, 1, sec)!=0) return -1;
