@@ -77,7 +77,11 @@ static int p_file_size(const char *path) { if (!vfs_mounted()) return -1; return
  * not need must not crash the kernel dereferencing it. */
 static void p_get_time(unsigned int *y, unsigned int *mo, unsigned int *d, unsigned int *h, unsigned int *mi, unsigned int *s) { rtc_time_t rt; if (y) *y=0; if (mo) *mo=0; if (d) *d=0; if (h) *h=0; if (mi) *mi=0; if (s) *s=0; if (generic_rtc_read(&rt)) { if (y) *y=(unsigned int)rt.year; if (mo) *mo=(unsigned int)rt.month; if (d) *d=(unsigned int)rt.day; if (h) *h=(unsigned int)rt.hour; if (mi) *mi=(unsigned int)rt.minute; if (s) *s=(unsigned int)rt.second; } }
 static void p_clear_screen(void) { if (g_gui_print_cb) g_gui_print_cb("\n"); }
-static void p_sleep_ms(unsigned int ms) { volatile uint32_t i; uint32_t n = ms * 2000u; for (i=0;i<n;i++) { __asm__ volatile ("pause"); } }
+/* Widen before multiplying: in 32 bits ms * 2000 wraps for any
+ * sleep over ~35 minutes, turning a long sleep into a near-zero
+ * one. The loader's fse_api_sleep_ms uses a 64-bit Stall count,
+ * so the kernel path should not wrap either. */
+static void p_sleep_ms(unsigned int ms) { volatile uint64_t i; uint64_t n = (uint64_t)ms * 2000u; for (i=0;i<n;i++) { __asm__ volatile ("pause"); } }
 static int p_file_read(const char *path, char *buf, unsigned int sz)
 {
     uint32_t got = 0;
