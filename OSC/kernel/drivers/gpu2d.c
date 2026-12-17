@@ -21,11 +21,13 @@ void gpu2d_fill_rect(uint32_t *fb, uint32_t pitch,
     if (!fb || w == 0 || h == 0 || pitch == 0) return;
     if (x >= pitch) return;
     if (w > pitch - x) w = pitch - x; /* clamp to the row */
+    /* Row offsets below cast y/dy to uint64_t BEFORE adding
+     * row: (y + row) in uint32_t would wrap near UINT32_MAX. */
     if (cpu_has_sse2()) {
 #ifdef __SSE2__
         __m128i v = _mm_set1_epi32((int)colour);
         for (row = 0; row < h; row++) {
-            uint32_t *dst = fb + (uint64_t)(y + row) * pitch + x;
+            uint32_t *dst = fb + ((uint64_t)y + row) * pitch + x;
             uint32_t i = 0;
             /* 4 pixels at a time. _mm_storeu_*: the row start
              * need not be 16-byte aligned (x can be odd). */
@@ -37,7 +39,7 @@ void gpu2d_fill_rect(uint32_t *fb, uint32_t pitch,
 #endif
     }
     for (row = 0; row < h; row++) {
-        uint32_t *dst = fb + (uint64_t)(y + row) * pitch + x;
+        uint32_t *dst = fb + ((uint64_t)y + row) * pitch + x;
         uint32_t i;
         for (i = 0; i < w; i++) dst[i] = colour;
     }
@@ -61,7 +63,7 @@ void gpu2d_copy_rect(uint32_t *dst_fb, uint32_t dst_pitch,
         const __m128i mask = _mm_set1_epi32(0x00FFFFFF);
         for (row = 0; row < h; row++) {
             const uint8_t *s = src + (uint64_t)row * src_pitch_px * 4u;
-            uint32_t *d = dst_fb + (uint64_t)(dy + row) * dst_pitch + dx;
+            uint32_t *d = dst_fb + ((uint64_t)dy + row) * dst_pitch + dx;
             uint32_t i = 0;
             for (; i + 4 <= w; i += 4) {
                 __m128i px = _mm_loadu_si128((const __m128i *)(s + (uint64_t)i * 4u));
@@ -79,7 +81,7 @@ void gpu2d_copy_rect(uint32_t *dst_fb, uint32_t dst_pitch,
     /* Scalar fallback: identical pixels to the old flush loop. */
     for (row = 0; row < h; row++) {
         const uint8_t *s = src + (uint64_t)row * src_pitch_px * 4u;
-        uint8_t *d = (uint8_t *)(dst_fb + (uint64_t)(dy + row) * dst_pitch + dx);
+        uint8_t *d = (uint8_t *)(dst_fb + ((uint64_t)dy + row) * dst_pitch + dx);
         uint32_t x;
         for (x = 0; x < w; x++) {
             d[0] = s[0]; d[1] = s[1]; d[2] = s[2]; d[3] = 0;
