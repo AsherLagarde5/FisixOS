@@ -600,6 +600,10 @@ int ffs_read_file(ffs_vol_t *vol, const char *path,
     uint8_t inode[FFS_INODE_SIZE];
     uint32_t size, off = 0;
     int r;
+    /* Zero the out-param first (same as vfs_read): on any failure
+       return below the caller must see 0 bytes, not whatever stale
+       value it happened to pass in. */
+    if (out_len) *out_len = 0;
     if (!vol || !path || !out) return -1;
     r = ffs_lookup(vol, path, &ino);
     if (r != 0) return r;
