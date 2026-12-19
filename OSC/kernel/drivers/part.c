@@ -498,6 +498,9 @@ int part_add_mbr(const fisix_block_dev_t *dev, uint8_t mbr_type, int bootable,
     int r, i, slot=-1;
     uint64_t first, last;
     if (!dev_is_512(dev) || mbr_type==0 || size_sectors==0) return PART_ERR_UNSUPPORTED;
+    /* MBR start/size fields are 32 bits: reject values that
+     * would silently truncate into a different partition. */
+    if (size_sectors > 0xFFFFFFFFULL) return PART_ERR_OUT_OF_RANGE;
     r = part_probe(dev, &t);
     if (r!=PART_OK || t.scheme!=PART_SCHEME_MBR) return PART_ERR_NO_TABLE;
     if (first_lba==0) {
@@ -517,6 +520,7 @@ int part_add_mbr(const fisix_block_dev_t *dev, uint8_t mbr_type, int bootable,
     } else {
         first = first_lba;
     }
+    if (first > 0xFFFFFFFFULL) return PART_ERR_OUT_OF_RANGE;
     last = first + size_sectors - 1;
     if (last >= dev->sectors) return PART_ERR_OUT_OF_RANGE;
     for (i=0;i<t.count;i++) if (ranges_overlap(first, last, t.entries[i].first_lba, t.entries[i].last_lba)) return PART_ERR_OVERLAP;
