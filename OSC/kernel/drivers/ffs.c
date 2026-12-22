@@ -34,6 +34,9 @@ int ffs_kernel_write(const char *path, const uint8_t *data, uint32_t len) {
 }
 
 int ffs_kernel_read(const char *path, uint8_t *out, size_t out_cap, uint32_t *out_len) {
+    /* Match ffs_read_file: a failed read reports 0 bytes, even when
+       the volume is not mounted and the core is never reached. */
+    if (out_len) *out_len = 0;
     if (!g_mounted) return -1;
     return ffs_read_file(&g_vol, path, out, out_cap, out_len);
 }
