@@ -19,6 +19,7 @@ static void fisix_crc32_make_table(void) {
 
 uint32_t fisix_crc32_update(uint32_t crc, const uint8_t *data, size_t len) {
     size_t i;
+    if (!data && len) return crc;
     if (!crc_table_ready) fisix_crc32_make_table();
     /* Internal form: start with 0xFFFFFFFF, do NOT XOR here.
        fisix_crc32() applies the final XOR once at the end. */
