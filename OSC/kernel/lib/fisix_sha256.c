@@ -43,6 +43,7 @@ static void fisix_sha256_transform(fisix_sha256_ctx *ctx, const uint8_t data[]) 
 }
 
 void fisix_sha256_init(fisix_sha256_ctx *ctx) {
+    if (!ctx) return;
     ctx->datalen = 0;
     ctx->bitlen = 0;
     ctx->state[0] = 0x6a09e667U; ctx->state[1] = 0xbb67ae85U;
@@ -53,6 +54,7 @@ void fisix_sha256_init(fisix_sha256_ctx *ctx) {
 
 void fisix_sha256_update(fisix_sha256_ctx *ctx, const uint8_t *data, size_t len) {
     size_t i;
+    if (!ctx || !data) return; /* NULL data: nothing to absorb */
     for (i = 0; i < len; ++i) {
         ctx->data[ctx->datalen] = data[i];
         ctx->datalen++;
@@ -65,7 +67,9 @@ void fisix_sha256_update(fisix_sha256_ctx *ctx, const uint8_t *data, size_t len)
 }
 
 void fisix_sha256_final(fisix_sha256_ctx *ctx, uint8_t hash[32]) {
-    uint32_t i = ctx->datalen;
+    uint32_t i;
+    if (!ctx || !hash) return;
+    i = ctx->datalen;
     if (ctx->datalen < 56) {
         ctx->data[i++] = 0x80;
         while (i < 56) ctx->data[i++] = 0x00;
@@ -95,6 +99,8 @@ void fisix_sha256_final(fisix_sha256_ctx *ctx, uint8_t hash[32]) {
 
 void fisix_sha256(const uint8_t *data, size_t len, uint8_t hash[32]) {
     fisix_sha256_ctx ctx;
+    if (!hash) return;
+    if (!data) len = 0; /* NULL data hashes as the empty message */
     fisix_sha256_init(&ctx);
     if (len) fisix_sha256_update(&ctx, data, len);
     fisix_sha256_final(&ctx, hash);
