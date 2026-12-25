@@ -91,6 +91,11 @@ size_t fisix_strnlen(const char *s, size_t max)
 char *fisix_strcpy(char *dst, const char *src)
 {
     size_t i = 0;
+    /* NULL-tolerant like fisix_strlen above: a NULL dst has
+     * nowhere to write, and a NULL src copies as "" so dst
+     * still ends up a valid empty string instead of faulting. */
+    if (!dst) return dst;
+    if (!src) { dst[0] = 0; return dst; }
     while (src[i]) { dst[i] = src[i]; i++; }
     dst[i] = 0;
     return dst;
@@ -111,6 +116,11 @@ char *fisix_strncpy(char *dst, const char *src, size_t n)
 int fisix_strcmp(const char *a, const char *b)
 {
     size_t i = 0;
+    /* NULL compares as "" (fisix_strlen(NULL) == 0), so a
+     * missing string sorts before any non-empty one instead
+     * of faulting on the first byte. */
+    if (!a) a = "";
+    if (!b) b = "";
     while (a[i] && a[i] == b[i]) i++;
     return (int)(uint8_t)a[i] - (int)(uint8_t)b[i];
 }
