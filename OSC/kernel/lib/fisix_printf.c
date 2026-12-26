@@ -47,7 +47,12 @@ int fisix_vsnprintf(char *buf, size_t size, const char *fmt, va_list ap) {
         {
             int width = 0, zero_pad = 0, longs = 0;
             if (*fmt == '0') { zero_pad = 1; fmt++; }
-            while (*fmt >= '0' && *fmt <= '9') { width = width * 10 + (*fmt - '0'); fmt++; }
+            /* Saturate the width: a long digit run ("%9999999999d")
+               would overflow int in width * 10 (signed-overflow UB)
+               and could wrap to a negative width. Cap accumulation
+               well past any real field width; remaining digits are
+               still consumed so the conversion spec parses. */
+            while (*fmt >= '0' && *fmt <= '9') { if (width < 100000) width = width * 10 + (*fmt - '0'); fmt++; }
             if (*fmt == 'l') { longs = 1; fmt++; if (*fmt == 'l') { longs = 2; fmt++; } }
             switch (*fmt) {
                 case 'd': case 'i':
