@@ -135,7 +135,13 @@ int fisix_strncmp(const char *a, const char *b, size_t n)
 
 char *fisix_strcat(char *dst, const char *src)
 {
-    size_t i = fisix_strlen(dst), j = 0;
+    size_t i, j = 0;
+    /* NULL-tolerant like fisix_strcpy: a NULL dst has nowhere
+     * to append, and a NULL src appends nothing (dst is left
+     * untouched) instead of faulting on src[0]. Without this,
+     * fisix_strlen(NULL) == 0 made a NULL dst write dst[0]. */
+    if (!dst || !src) return dst;
+    i = fisix_strlen(dst);
     while (src[j]) { dst[i++] = src[j++]; }
     dst[i] = 0;
     return dst;
@@ -143,7 +149,9 @@ char *fisix_strcat(char *dst, const char *src)
 
 char *fisix_strncat(char *dst, const char *src, size_t n)
 {
-    size_t i = fisix_strlen(dst), j = 0;
+    size_t i, j = 0;
+    if (!dst || !src) return dst; /* see fisix_strcat */
+    i = fisix_strlen(dst);
     while (j < n && src[j]) { dst[i++] = src[j++]; }
     dst[i] = 0;
     return dst;
