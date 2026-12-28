@@ -196,7 +196,11 @@ char *fisix_strstr(const char *hay, const char *needle)
 size_t fisix_strlcpy(char *dst, const char *src, size_t cap)
 {
     size_t i = 0;
-    if (cap == 0) return fisix_strlen(src);
+    /* NULL-tolerant like fisix_strcpy: a NULL src copies as ""
+     * (fisix_strlen(NULL) == 0 but src[i] would fault), and a
+     * NULL dst just reports the source length, same as cap 0. */
+    if (!src) src = "";
+    if (!dst || cap == 0) return fisix_strlen(src);
     while (src[i] && i + 1 < cap) { dst[i] = src[i]; i++; }
     dst[i] = 0;
     return fisix_strlen(src);
@@ -204,7 +208,12 @@ size_t fisix_strlcpy(char *dst, const char *src, size_t cap)
 
 size_t fisix_strlcat(char *dst, const char *src, size_t cap)
 {
-    size_t dlen = fisix_strnlen(dst, cap);
+    size_t dlen;
+    /* See fisix_strlcpy: NULL src appends nothing, and a NULL
+     * dst reports the source length instead of writing to it. */
+    if (!src) src = "";
+    if (!dst) return fisix_strlen(src);
+    dlen = fisix_strnlen(dst, cap);
     size_t slen = fisix_strlen(src);
     size_t i = 0;
     if (dlen == cap) return cap + slen; /* no room, dst unusable */
