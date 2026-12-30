@@ -256,7 +256,7 @@ unsigned long fisix_strtoul(const char *s, char **end, int base)
 {
     const char *p = s;
     unsigned long v = 0;
-    int overflow = 0, neg = 0;
+    int overflow = 0, neg = 0, any = 0;
     if (!s) {
         if (end) *end = (char *)s;
         return 0;
@@ -272,6 +272,7 @@ unsigned long fisix_strtoul(const char *s, char **end, int base)
             p += 2;
         } else if (p[0] == '0') {
             base = 8;
+            any = 1; /* the leading 0 is itself a digit */
             p++;
         } else {
             base = 10;
@@ -291,9 +292,13 @@ unsigned long fisix_strtoul(const char *s, char **end, int base)
                     (unsigned long)base)
             overflow = 1; /* next step would wrap */
         v = v * (unsigned long)base + (unsigned long)d;
+        any = 1;
         p++;
     }
-    if (end) *end = (char *)p;
+    /* No digits converted: end points at the original string,
+     * not past any leading spaces/sign, as strtoul requires. */
+    if (end) *end = (char *)(any ? p : s);
+    if (!any) return 0;
     if (overflow) return (unsigned long)-1;
     return neg ? (unsigned long)(0UL - v) : v;
 }
@@ -314,7 +319,9 @@ long fisix_strtol(const char *s, char **end, int base)
         p++;
     }
     v = fisix_strtoul(p, &tmp_end, base);
-    if (end) *end = tmp_end;
+    /* No conversion (or invalid base): end is the original
+     * string, not past the spaces/sign stripped above. */
+    if (end) *end = (tmp_end == p) ? (char *)s : tmp_end;
     if (v > (unsigned long)0x7fffffffffffffffUL) {
         /* Overflow: clamp. The standard would set errno; the
          * kernel has no errno, so the clamp is the signal. */
