@@ -170,24 +170,29 @@ char *fisix_strncat(char *dst, const char *src, size_t n)
 
 char *fisix_strchr(const char *s, int c)
 {
+    /* The standard converts c to char first, so a c that
+     * wraps to 0 (e.g. 256) searches for the terminating
+     * NUL, not for a byte that can never appear. */
+    char want = (char)c;
     while (s && *s) {
-        if (*s == (char)c) return (char *)s;
+        if (*s == want) return (char *)s;
         s++;
     }
     /* strchr finds the terminating NUL when c == 0. */
-    if (c == 0 && s) return (char *)s;
+    if (want == 0 && s) return (char *)s;
     return NULL;
 }
 
 char *fisix_strrchr(const char *s, int c)
 {
     const char *last = NULL;
+    char want = (char)c; /* converted first, see fisix_strchr */
     if (!s) return NULL;
     while (*s) {
-        if (*s == (char)c) last = s;
+        if (*s == want) last = s;
         s++;
     }
-    if (c == 0) return (char *)s;
+    if (want == 0) return (char *)s;
     return (char *)last;
 }
 
