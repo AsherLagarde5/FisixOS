@@ -6,8 +6,14 @@ static void out_char(char *buf, size_t size, size_t *pos, char c) {
     (*pos)++;
 }
 
-static void out_str(char *buf, size_t size, size_t *pos, const char *s) {
+static void out_str(char *buf, size_t size, size_t *pos, const char *s,
+                    int width) {
+    size_t len = 0;
     if (!s) s = "(null)";
+    /* Field width pads with spaces, like the numeric path;
+       the '0' flag does not apply to strings. */
+    while (s[len]) len++;
+    while ((size_t)width > len) { out_char(buf, size, pos, ' '); width--; }
     while (*s) out_char(buf, size, pos, *s++);
 }
 
@@ -76,13 +82,14 @@ int fisix_vsnprintf(char *buf, size_t size, const char *fmt, va_list ap) {
                     else out_uint(buf, size, &pos, va_arg(ap, unsigned int), 16, 1, width, zero_pad);
                     break;
                 case 's':
-                    out_str(buf, size, &pos, va_arg(ap, const char *));
+                    out_str(buf, size, &pos, va_arg(ap, const char *), width);
                     break;
                 case 'c':
+                    while (width > 1) { out_char(buf, size, &pos, ' '); width--; }
                     out_char(buf, size, &pos, (char)va_arg(ap, int));
                     break;
                 case 'p':
-                    out_str(buf, size, &pos, "0x");
+                    out_str(buf, size, &pos, "0x", 0);
                     out_uint(buf, size, &pos, (unsigned long long)va_arg(ap, void *), 16, 0, 0, 0);
                     break;
                 case '%':
