@@ -88,10 +88,22 @@ int fisix_vsnprintf(char *buf, size_t size, const char *fmt, va_list ap) {
                     while (width > 1) { out_char(buf, size, &pos, ' '); width--; }
                     out_char(buf, size, &pos, (char)va_arg(ap, int));
                     break;
-                case 'p':
+                case 'p': {
+                    unsigned long long v =
+                        (unsigned long long)va_arg(ap, void *);
+                    unsigned long long t = v;
+                    int total = 3; /* "0x" plus at least one digit */
+                    while (t >= 16) { total++; t >>= 4; }
+                    /* Field width applies to %p too: spaces go
+                       before the prefix, '0' padding after it. */
+                    if (!zero_pad)
+                        while (width > total) { out_char(buf, size, &pos, ' '); width--; }
                     out_str(buf, size, &pos, "0x", 0);
-                    out_uint(buf, size, &pos, (unsigned long long)va_arg(ap, void *), 16, 0, 0, 0);
+                    if (zero_pad)
+                        while (width > total) { out_char(buf, size, &pos, '0'); width--; }
+                    out_uint(buf, size, &pos, v, 16, 0, 0, 0);
                     break;
+                }
                 case '%':
                     out_char(buf, size, &pos, '%');
                     break;
